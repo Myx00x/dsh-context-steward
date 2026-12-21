@@ -1,0 +1,99 @@
+# dsh-context-steward —— 本插件作为 profile 层（bundle）插入的 Loader 行。
+#
+# 这一层插到 profile 根上，所以它是**全局**插件：同一个 Host 里由它创建的
+# 每个 Agent（Lead、subagent、workflow 子代理）都拿到同一份硬约束提示段，
+# 也都走同一套闸门。
+- insert:
+    - id: hard-constraints
+      name: dsh-context-steward
+      config:
+        enabled: true
+        # 长任务加强：本地透传代理（本插件自起，不依赖第三方插件）。
+        # 第一步只起服务、不接管流量；确认端口在听再把 provider 的 baseURL 指过来。
+        contextFold:
+          port: 18788
+          providers:
+            # Example only: replace with your own OpenAI-compatible provider,
+            # or delete the whole contextFold block if you do not use the
+            # local folding proxy.
+            example-provider:
+              target: 'https://api.example.com/v1'
+              apiKeyEnv: EXAMPLE_PROVIDER_API_KEY
+        # 全部“制作类任务”默认归档根目录（可写多个；会话里首次写入这些目录
+        # 下的文件会自动认领该会话的归档根）。留空时回退到当前会话工作目录。
+        archiveRoots: []
+        # hard = 闸门拦截（默认）；soft = 只提示不拦截。
+        enforcement: hard
+        # 系统临时目录（%TEMP%）是否算合规落点：只放过临时脚本／中间产物，
+        # 产出与素材仍必须进归档根。false = 连临时目录也拦（2026-10-11 之前的行为，
+        # 会把模型连探针脚本都写不出来，不建议）。
+        allowTempDir: true
+        # 落点被拦之后是否**主动**投一条纠正消息（把它推回正轨），而不是只丢一个 Error。
+        # 目前该行为恒开；这条注释留作说明，配置项见 README 的配置表。
+        # auto = 从用户消息里识别制作意图；always = 每个会话都当制作任务。
+        #
+        # 2026-11-23 用户定「统一设置」后改成 always：**开不开、拦不拦只看设置页的逐条档位**。
+        # 以前这里是 auto + 下面写死 `productionConstraints: false`（那是"生产·标准"等
+        # 预设卡片时代的口径），于是出现「设置里把收尾报备设成拦，实际整轮结束都不问」。
+        taskDetection: always
+        # 制作类约束总开关（九条铁律／四件套／收尾报备那几段提示）。
+        # 显式写成 true：统一设置之后没有"非生产会话"这回事了。
+        productionConstraints: true
+        # 不确定表述、思考语言、选项清单三项“事后巡检”提示。默认开。
+        inspectFinalOutput: true
+        # 是否注册 dsh_hard_constraints 自查工具。
+        registerInspectTool: true
+        # ── 第 9 条（思考与回复一律用中文）的硬约束档位 ──
+        # off = 完全不管；notice = 只统计违规次数、不插手；
+        # enforce = 检测到“英文为主”就由插件主动插一条中文纠正消息，
+        #           连续 languageHardStopAfter 次不改则中断本轮并要求用中文重来。
+        languageGate: enforce
+        # main = 只管主会话（跑腿的子代理不拦，省它的时间）；all = 连子代理一起管。
+        languageScope: main
+        # 同一个 turn 内最多插几条纠正消息。
+        languageCorrectionsPerTurn: 1
+        # 连续违规多少条消息后中断本轮；设 0 = 只纠正、永不中断。
+        languageHardStopAfter: 2
+        # ── “动手前先读速查记忆”闸门 ──
+        # 2026-11-23：本键**已退役**，仅为兼容老 profile 保留。闸门与提醒现在只认
+        # 设置页的逐条档位 `quickRef`（off / notice / block，按会话独立）。
+        # 旧口径（本键 + 页面上那颗「速查·强制」按钮 + “生产会话”）三处各算一遍，
+        # 结果：设置页改成关也不生效、面板说不会拦却照拦、按钮时亮时不亮。
+        # 那颗按钮也已默认停用（见配置项 quickRefForceButton，代码保留，可显式打开）。
+        # ── 上下文卫生（省 token 的**行为规范**，不裁剪历史、不改宿主计费）──
+        # off = 不提；notice = 六条规则（默认）；guide = 规则 + 折叠写法示例。
+        # 六条：①折叠单位是任务段落 ②中途不删依据 ③保留最近工作集
+        # ④结论外化不静默 ⑤读取有界（≤400 行/先 grep 定位/长日志看尾部）
+        # ⑥调用合并（一条命令拿全，减少新增工具结果 = 全价那部分）
+        contextHygiene: notice
+        # ── 统一系统提示词（2026-12-03）──
+        # true  = 用本插件的**一条** `complete: true` 段**整段替换**宿主提示词
+        #         （宿主的 harness/persona/20 个 TOOL_* 段全部不出现，只剩这一条）。
+        # false = 保持原样：宿主原提示词 + 本插件分段追加。
+        # 关回去只要把下面这行改成 false（或删掉整行）——默认值就是 false。
+        # ⚠️ 若另有第三方插件也注册 `complete: true`，宿主 `assemble()` 会直接抛错、
+        #    所有会话开不了口。本插件只能保证自己只注册一条，管不了别人。
+        unifiedPrompt: true
+
+# ───────────── 单流输出上限：省 token（2026-10-22）─────────────
+#
+# 为什么放在这里：工具输出是**新增上下文**的主要来源，而新增部分按全价计
+# （实测本机缓存命中率 98.4%，历史只值 1/10，所以砍“新增”才有效）。
+#
+# 依据：@deepseek-ai/dsh-pwsh-local 的 Config.maxOutputBytes 默认 64,000 字节；
+# 本机 patch 曾被调到 99,999（≈2.5 万 token/次）。改成 12000 ≈ 3 千 token。
+#
+# 不丢信息：超出部分本来就 spill 到临时文件（maxSpillBytes 默认 64 MB），
+# 截断处会写 [output truncated; full output: <路径>]，需要全文时 read + offset 精确取。
+# 且 pwsh 的截断保留**尾部**——报错、退出码、失败摘要都在那里。
+#
+# 等价 GUI 路径：设置 → 插件 → 终端 → 「单流输出上限（字节）」
+# （由 @deepseek-ai/dsh-client-ui-settings-shell 提供，走 configForms 的 pwsh-sandbox 命名空间）
+#
+# 回退：把 12000 改回 99999，或直接删掉这一条（回落到 64,000）。
+# 注意：只覆盖 pwsh 主通道；dsh-ops 的 ops_bash 走它自己的 bash-local，
+#       其组件 Config 没有 maxOutputBytes 字段，改不动。
+- id: pwsh-sandbox
+  name: '@deepseek-ai/dsh-pwsh-sandbox'
+  config:
+    maxOutputBytes: 12000

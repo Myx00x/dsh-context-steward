@@ -1,0 +1,84 @@
+{
+  "name": "dsh-context-steward",
+  "version": "0.1.4",
+  "description": "DeepSeek Harness (DSH) plugin for persistent behavior constraints, project memory, prompt/context management, folding proxy, session prewarm/retention, and Windows desktop helpers.",
+  "license": "MIT",
+  "author": "Myx00x",
+  "homepage": "https://github.com/Myx00x/dsh-context-steward#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Myx00x/dsh-context-steward.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Myx00x/dsh-context-steward/issues"
+  },
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./core": "./lib/core.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "assets",
+    "src",
+    "docs",
+    "examples",
+    "scripts",
+    "tools",
+    "README.md",
+    "COMPATIBILITY.md",
+    "LICENSE",
+    "build-client.mjs",
+    "cordis.patch.yml"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node test/history-prewarm.mjs && node test/history-prewarm-client.mjs",
+    "build:client": "node build-client.mjs",
+    "package:zip": "node tools/package-zip.mjs -Zip"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/dsh-llm": "^0.2.0-rc.2 || ^0.3.0-rc.1",
+    "@deepseek-ai/dsh-system-prompt": "^0.2.0-rc.2 || ^0.3.0-rc.1",
+    "@deepseek-ai/dsh-tools": "^0.2.0-rc.2 || ^0.3.0-rc.1"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "^3.18.1",
+    "nodemailer": "^10.6.7"
+  },
+  "optionalDependencies": {
+    "onnxruntime-node": "^1.21.0"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "ai-agent",
+    "context-management",
+    "memory",
+    "windows"
+  ]
+}
