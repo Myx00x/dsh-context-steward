@@ -32,7 +32,7 @@
 | 纯逻辑与提示/记忆（`lib/core.js`、`lib/unified-prompt.js`、`lib/memory-*.js`） | 中 | 大部分是普通 JS；难在事件触发与消息准入。可先跑纯逻辑测试，再验证宿主装配 |
 | 闸门与工具（`lib/apply.js`、`lib/our-tool.js`、`lib/tool-*.js`） | 中高 | 依赖工具运行时 guard 返回约定、中文纠正所需 steer/cancel/followup；功能多，回归面广 |
 | 折叠代理（`lib/proxy-fold.js`、`lib/auto-providers.js`、`lib/ocg-think-fix.js`） | 高 | 419KB 级的请求/响应改写；对上游流式结构、思考和工具调用字段敏感，必须用真实 provider 样本回归 |
-| 本地检索（`lib/local-search.js`、`lib/retrieval.js`） | 中 | 词法检索无平台依赖；向量检索需要可选 `onnxruntime-node`、模型文件与 Windows DirectML；缺依赖时 fail-open 到词法 |
+| 本地检索（`lib/local-search.js`、`lib/retrieval.js`） | 中 | 词法检索无平台依赖；向量检索需要可选 `onnxruntime-node` 与 Windows DirectML，ONNX 权重已随仓库附带（`models/bge-small-zh-v1.5/`，约 68 MB）；缺运行库时 fail-open 到词法 |
 | 历史预加载/常驻（`lib/history-prewarm.js`、`src/client.js` 的 prewarm/retain 段） | **高** | Host 缓存、revision、lease 释放、resolveAgent 晋升、renderer 侧 retain 与 DOM 选择器同时耦合。需同时看 `history-observe`、`history-prewarm`、`client-retain` 与真实切页耗时 |
 | Web UI（`src/client.js` → `build-client.mjs` → `lib/client.js`） | 高 | React 注入 + DOM 选择器 + remote RPC；前端改版时容易失效，且必须重启 DSH 验证 |
 | 原生辅助（`lib/cpu-governor.js`、`lib/process-keeper.js`、`lib/native-sound.js`、`lib/task-end-sound.js`、`lib/delete-autorecycle*.js`） | 高（跨平台需重写） | Win32 API / PowerShell / `winmm` / .NET 编译；非 Windows 只能降级 |

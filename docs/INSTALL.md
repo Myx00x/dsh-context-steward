@@ -36,7 +36,7 @@ Test-Path "$env:USERPROFILE\.dsh\profiles\node_modules\@deepseek-ai"
   node .\tools\extract-asar-deps.mjs --asar "C:\Program Files\DeepSeek Harness\resources\app.asar"
   ```
 
-如果系统没有 `node_modules` 中的 `nodemailer`，邮件提醒会在发信时明确失败；不使用邮件可以忽略。向量检索所需的 `onnxruntime-node` 和模型文件为可选，不装时词法检索仍可用。
+如果系统没有 `node_modules` 中的 `nodemailer`，邮件提醒会在发信时明确失败；不使用邮件可以忽略。向量检索所需的 `bge-small-zh-v1.5` ONNX 权重已随仓库放在 `models/`，无需另外下载；只需可选依赖 `onnxruntime-node`，没有它时词法检索仍可用。
 
 ## 2. 把插件加入 profile
 

@@ -31,14 +31,14 @@
 | Web 客户端 | DSH Desktop 内置 Web GUI；依赖 `window.__ModuleLoader__`、宿主注入的 React、侧栏 `[data-row-key]` / `[data-chat-flow-key]` DOM 结构和 `@deepseek-ai/dsh-api-remotes` | DSH 前端改版时 UI 面板、设置页、预加载选择器可能失效；Host 逻辑不一定同时失效 |
 | 历史预加载/常驻 | 依赖 Host `sessionQuery.observeSession`、`sessionController.resolveAgent`、Agent 生命周期和 renderer 的 `sessions.retain` + `conversation` facet | 这是全项目最易随 DSH 版本变化的部分：服务名、返回对象、`source/facets` 语义变化都会影响预热是否命中或页面是否常驻 |
 | 原生组件 | `assets/bin/DhcCpuGuard.exe`、`DhcProcessKeeper.exe`、`DhcSoundPlayer.exe`，源码在 `assets/*/*.cs`，x64 .NET Framework 4.x csc 编译 | 只能 Windows 运行；换架构/系统需重写或重编译；源码随仓库提供便于审计和移植 |
-| 可选依赖 | `nodemailer`（邮件）、`onnxruntime-node`（本地向量检索，Windows DirectML） | 邮件仅 QQ/Foxmail 域名走 SMTP 直发，其他地址不假装支持；`models/` 模型不随仓库发布，缺失时语义检索不可用，词法检索仍可用 |
+| 可选依赖 | `nodemailer`（邮件）、`onnxruntime-node`（本地向量检索，Windows DirectML） | 邮件仅 QQ/Foxmail 域名走 SMTP 直发，其他地址不假装支持；`models/bge-small-zh-v1.5/` 的 ONNX 权重已随仓库附带（约 68 MB），**不需要另行下载**；若 `onnxruntime-node` 未装入，语义检索退回词法检索 |
 
 ### 实测范围与边界
 
 - 最后实机验证：2026-12，Windows x64 桌面版 DSH `0.3.0-rc.3`，Node `24.20.0`；宿主日志可见配置加载、预加载/常驻、提示音/进程守护等启动链路。
 - 开发机私有的完整回归矩阵含 200+ 项（包括直接从 DSH `app.asar` 抽真包核对契约的冒烟与集成测试）；**公开仓库只随附 2 个不依赖 DSH 安装的预加载专项回归**，其余测试依赖本机 DSH 安装与内部夹具，不保证开箱运行。
 - 未测试：DSH 0.1.x（没有 Agent 预设机制）、其他 Windows/DSH nightly 组合、Linux、macOS、跨 Host 进程、独立 Node CLI 场景。
-- 本项目不是 DeepSeek 官方项目，也不包含 DSH 本体、asar 包或模型文件。
+- 本项目不是 DeepSeek 官方项目，也不包含 DSH 本体或 asar 包；随仓库附带本地检索模型 `bge-small-zh-v1.5` 的 ONNX 权重（MIT，来源与校验值见 `models/README.md`）。
 
 ## 适配难度
 
@@ -49,7 +49,7 @@
 | 铁律、记忆、轮记、项目定义（`lib/core.js`、`lib/apply.js` 部分） | 中 | `systemPrompt`、`tools`、`agent/*`、`session/event` 等事件与服务；消息 `source.kind` 准入 | 调整提示段注册、消息生产者 `source.kind`、配置 schema 与对应纯逻辑测试；这部分也可能因宿主事件签名变化而静默少触发 |
 | 硬闸门 `tools.guard`、工具披露与中文纠正 | 中高 | `ctx.tools.guard()`、工具调用参数/结果形状、`agent.steer`/`cancel`/`followup` 行为 | 用真 DSH 包核对 hook 入参与拦截返回形态；防止误拦/漏拦、注入被准入拒绝。`languageGate` 靠字符统计不是语义识别 |
 | 折叠代理 `contextFold` + provider 自动路由 | 高 | 自起本地 HTTP 代理；OpenAI chat/completions 请求/响应、流式 SSE、reasoning/思考字段、provider 路由与密钥环境变量 | 不同 provider 的 reasoning 字段、工具调用增量、缓存键与错误形状都不同；改宿主路由或上游协议时要重测流式折叠与回退，不能只看非流式 |
-| 本地检索 `local-search`/`retrieval` | 中 | 可选 `onnxruntime-node`、DirectML、模型文件；缺依赖时词法检索回退 | 换平台需换 ONNX execution provider；模型路径、分词与索引格式变更时同步重建缓存 |
+| 本地检索 `local-search`/`retrieval` | 中 | 可选 `onnxruntime-node`、DirectML；模型权重已随仓库附带；缺运行库时词法检索回退 | 换平台需换 ONNX execution provider；模型路径、分词与索引格式变更时同步重建缓存 |
 | 历史会话预加载与全量常驻 | **高** | `sessionQuery.observeSession` 返回的 `source` / `revision` / `lease`；`sessionController.resolveAgent`；`agents` 生命周期；`sessions.retain(..., {facets:{conversation:true}})`；客户端 `conversation` 装配与侧栏 DOM | 这是升级最容易“表面正常、实际退化为慢加载”的地方。要同时验证 Host 缓存 `reusedSource=prepared/live`、revision 失效、lease 释放、live 激活、renderer retain 与切换页耗时 |
 | Web 客户端 UI/设置页 | 高 | `window.__ModuleLoader__`、React 注入、DOM 选择器、remote RPC、会话/插件设置存储 | 先找新 DOM 锚点与 remote 方法；改选择器时不能让所有操作卡死；无浏览器自动化时需人工在 DSH 界面验收 |
 | Windows 原生辅助（CPU/进程/提示音） | 高（跨平台则需重写） | Win32 优先级/EcoQoS/亲和性/进程树/`winmm` PlaySound；PowerShell 回收站；WAV 资源 | Windows 内核对新系统行为重测；换 Linux/macOS 需按平台重写同等守护/播放/回收站逻辑，无法靠配置打开 |

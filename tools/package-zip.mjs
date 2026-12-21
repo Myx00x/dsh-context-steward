@@ -21,6 +21,7 @@ const INCLUDE = [
   'cordis.patch.yml',
   'README.md',
   'lib',
+  'models',
   'assets',
   'src',
 ];
