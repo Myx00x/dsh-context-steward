@@ -36,7 +36,7 @@
 ### 实测范围与边界
 
 - 最后实机验证：2026-12，Windows x64 桌面版 DSH `0.3.0-rc.3`，Node `24.20.0`；宿主日志可见配置加载、预加载/常驻、提示音/进程守护等启动链路。
-- 开发机私有的完整回归矩阵含 200+ 项（包括直接从 DSH `app.asar` 抽真包核对契约的冒烟与集成测试）；**公开仓库只随附 2 个不依赖 DSH 安装的预加载专项回归**，其余测试依赖本机 DSH 安装与内部夹具，不保证开箱运行。
+- 开发机私有的完整回归矩阵含 200+ 项（包括直接从 DSH `app.asar` 抽真包核对契约的冒烟与集成测试）；**公开仓库随附不依赖本机 DSH 安装的预加载、轮记回填/分桶与折叠稳定锚回归**，其余测试依赖本机 DSH 安装与内部夹具，不保证开箱运行。
 - 未测试：DSH 0.1.x（没有 Agent 预设机制）、其他 Windows/DSH nightly 组合、Linux、macOS、跨 Host 进程、独立 Node CLI 场景。
 - 本项目不是 DeepSeek 官方项目，也不包含 DSH 本体或 asar 包；随仓库附带本地检索模型 `bge-small-zh-v1.5` 的 ONNX 权重（MIT，来源与校验值见 `models/README.md`）。
 
@@ -59,7 +59,7 @@
 
 1. **先备份** `~/.dsh/profiles/<profile>/package.json`、profile patch 和插件目录；DSH RC 不保证配置向后兼容。
 2. 记录 DSH 版本与 `app.asar` 路径；用 `tools/extract-asar-deps.mjs` 或 `test/asar-loader.mjs` 从真实安装包核对 `@deepseek-ai/*` 的导出与事件/服务名，**不要按旧类型声明猜**。
-3. 运行公开测试：`npm test`（预加载 Host/client 两个专项）；若你保留了私有测试矩阵，再跑全量及 `test/smoke.mjs` 这类真包冒烟。
+3. 运行公开测试：`npm test`（预加载、轮记回填/分桶与折叠稳定锚回归）；若你保留了私有测试矩阵，再跑全量及 `test/smoke.mjs` 这类真包冒烟。
 4. 启动 DSH，检查插件 `boot.log`：关注 `apply-start`、`hook-error`、`history-observe`、`history-prewarm`、`client-retain`、`process-keeper`、`cpu-governor`。
 5. 真机会话核对：`dsh_hard_constraints` 可调用；删除命令被拦；设置页能改按会话档位；切换几个对话看日志是否 `prepared/live` 命中且 `client-retain` 成功；托盘隐藏后切回检查提示音和进程优先级。
 6. 如果 DSH 更新破坏了内部契约，按上表逐块修并更新 `peerDependencies` 与兼容性说明；不要把“能 import”当成“已适配”。
@@ -111,13 +111,14 @@
 - 预加载与常驻有资源预算（条数、源体积、可用内存）；超预算或 CPU>50% 时会暂停、跳过或降级为 prepared，不等于每个对话都保证瞬时打开。
 - 预加载/常驻、提示音、进程守护等 Windows 原生增强依赖 DSH 内部实现和 Windows API；换版本/系统可能静默降级或失效，需按上表重新核对。
 - 折叠代理依赖 provider 的 OpenAI 兼容行为；不同上游对 reasoning、tool call、流式增量的字段不同，可能只对已验证 provider 有效。
-- 公开仓库只带 2 个不依赖 DSH 的预加载回归；其余集成测试依赖开发机本地 DSH 与私有夹具，未随仓库发布。
+- 公开仓库随附预加载、轮记回填/分桶与折叠稳定锚回归；其余集成测试依赖开发机本地 DSH 与私有夹具，未随仓库发布。
 
 ## 开发与测试
 
 ```powershell
 node --version        # >=22
-npm test              # 公开仓库：预加载 Host/client 两个自包含回归
+npm test              # 公开仓库：预加载、轮记回填/分桶与折叠稳定锚回归
+node tools/fold-simulation.mjs --out <目录>  # 离线折叠流程模拟（16 个场景）
 node build-client.mjs # 修改 src/client.js 后重建 lib/client.js
 node tools/package-zip.mjs -Zip   # 可选：按 package.json 的运行文件打包到 dist/
 ```
