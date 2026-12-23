@@ -10,6 +10,6 @@
 
 ## 来源与许可
 
-- 上游模型：[BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5)，MIT 许可；许可文本见 `MODEL-LICENSE.txt`。
+- 上游模型：[BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5)，MIT 许可；本项目自身代码/文档采用 MITNC-1.0，但模型权重不重许可，仍按上游 MIT 分发；许可文本见 `MODEL-LICENSE.txt`。
 - FP16 ONNX 导出：[Xenova/bge-small-zh-v1.5](https://huggingface.co/Xenova/bge-small-zh-v1.5)，快照提交 `75c43b069aac4d136ba6bc1122f995fedcfd2781`。
 - 权重来源和 SHA-256 校验值见 `onnx/MODEL_PROVENANCE.md`。

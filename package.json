@@ -2,7 +2,7 @@
   "name": "dsh-context-steward",
   "version": "0.1.7",
   "description": "DeepSeek Harness (DSH) plugin for persistent behavior constraints, project memory, prompt/context management, folding proxy, session prewarm/retention, and Windows desktop helpers.",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "Myx00x",
   "homepage": "https://github.com/Myx00x/dsh-context-steward#readme",
   "repository": {

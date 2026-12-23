@@ -1,5 +1,7 @@
 # dsh-context-steward（dsh-hard-constraints）
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 面向 **DeepSeek Harness（DSH）** 的上下文、记忆与行为约束插件。它把“制作类任务”的硬约束、可回查记忆、轮记、提示词统合、上下文折叠、工具披露、历史会话预加载/常驻，以及一些 Windows 桌面体验增强，集成在一个 profile 级 Cordis 插件里。
 
 > **English summary**: A Windows-first DeepSeek Harness (DSH) plugin for persistent behavior constraints, project memory, prompt/context management, OpenAI-compatible folding proxy, session prewarming/retention, and desktop UX helpers. It is tightly coupled to DSH internal services and to Windows. Tested only against DSH `0.3.0-rc.3` / Node `24.20` / Windows. See [兼容性](#兼容性先读这一节) and [COMPATIBILITY.md](COMPATIBILITY.md) before installing or upgrading DSH.
@@ -38,7 +40,7 @@
 - 最后实机验证：2026-12，Windows x64 桌面版 DSH `0.3.0-rc.3`，Node `24.20.0`；宿主日志可见配置加载、预加载/常驻、提示音/进程守护等启动链路。
 - 开发机私有的完整回归矩阵含 200+ 项（包括直接从 DSH `app.asar` 抽真包核对契约的冒烟与集成测试）；**公开仓库随附不依赖本机 DSH 安装的预加载、轮记回填/分桶与折叠稳定锚回归**，其余测试依赖本机 DSH 安装与内部夹具，不保证开箱运行。
 - 未测试：DSH 0.1.x（没有 Agent 预设机制）、其他 Windows/DSH nightly 组合、Linux、macOS、跨 Host 进程、独立 Node CLI 场景。
-- 本项目不是 DeepSeek 官方项目，也不包含 DSH 本体或 asar 包；随仓库附带本地检索模型 `bge-small-zh-v1.5` 的 ONNX 权重（MIT，来源与校验值见 `models/README.md`）。
+- 本项目不是 DeepSeek 官方项目，也不包含 DSH 本体或 asar 包；随仓库附带本地检索模型 `bge-small-zh-v1.5` 的 ONNX 权重（上游 MIT 许可，来源与校验值见 `models/README.md`）。
 
 ## 适配难度
 
@@ -103,7 +105,7 @@
 - 邮件授权码只存在本机插件数据目录，设置接口不回传明文，日志不打印；请勿把 `~/.dsh/plugin-data/`、`profiles/`、`记忆/留档` 或个人配置提交/上传。
 - `contextFold` 会在本机端口启动一个 OpenAI 兼容转发代理，向你在 `contextFold.providers` 配置的上游发送请求；不要把它暴露到公网，不使用就删除该段配置。
 - 原生辅助 exe 的源码在 `assets/` 中，重编脚本在 `tools/`；从非官方 fork 安装前请自行审查 Diff 与可执行文件哈希。
-- 本项目按 MIT 许可提供，不附带任何明示或默示担保；因 DSH 内部变更或配置错误导致的会话/配置损坏风险由使用者自行承担，生产使用前请备份 profile。
+- 本项目自身代码与文档按 **MIT + NO CLAUDE License (MITNC-1.0)** 提供（source-available，非 OSI 认可的开源协议），不附带任何明示或默示担保；因 DSH 内部变更或配置错误导致的会话/配置损坏风险由使用者自行承担，生产使用前请备份 profile。
 
 ## 已知限制
 
@@ -128,4 +130,8 @@ node tools/package-zip.mjs -Zip   # 可选：按 package.json 的运行文件打
 
 ## 许可与致谢
 
-MIT License，见 [LICENSE](LICENSE)。DeepSeek Harness、DSH 及其相关名称/接口属于其各自权利人；本项目为非官方社区插件。欢迎提交 issue/PR，但请附上 **DSH 版本、Windows/Node 版本、`boot.log` 相关分类日志与复现步骤**，这能显著降低适配成本。
+本项目自身代码与文档采用 **MIT + NO CLAUDE License (MITNC-1.0)**（source-available，非 OSI 认可的开源协议），见 [LICENSE](LICENSE)。该协议在 MIT 式宽松条款之外增加了 NO CLAUDE 排除条款：Anthropic, PBC 及其关联方、代表其行事的个人，以及由其控制或运营的 Claude、Claude Code、ClaudeBot 等系统不属于被授权方。若你代表 Anthropic 或其关联方，请勿使用本仓库。
+
+随附的 `bge-small-zh-v1.5` 模型权重、tokenizer 等上游组件保留其原始 MIT 许可（见 `models/bge-small-zh-v1.5/MODEL-LICENSE.txt`），不会因本项目许可证变更而被再许可。
+
+DeepSeek Harness、DSH 及其相关名称/接口属于其各自权利人；本项目为非官方社区插件。欢迎提交 issue/PR，但请附上 **DSH 版本、Windows/Node 版本、`boot.log` 相关分类日志与复现步骤**，这能显著降低适配成本。
