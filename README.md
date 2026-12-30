@@ -115,12 +115,23 @@
 - 折叠代理依赖 provider 的 OpenAI 兼容行为；不同上游对 reasoning、tool call、流式增量的字段不同，可能只对已验证 provider 有效。
 - 公开仓库随附预加载、轮记回填/分桶与折叠稳定锚回归；其余集成测试依赖开发机本地 DSH 与私有夹具，未随仓库发布。
 
+## 更新记录
+
+### 0.1.8（2026-12-30）
+
+- **修：切 `opencode-go/kimi-k3.2-flash` 等模型整轮失败**。OCG 官方模型目录里 `limit.output == limit.context`（如 1048576/1048576）的模型此前被原样写成 `maxTokens` ⇒ `dsh-compaction-basic` 的 `messageBudget = contextWindow − maxTokens = 0`，切换模型的 pre-step 抛 `MODEL_SWITCH_COMPACTION_FAILED`。`lib/ocg-model-discovery.js` 新增 `safeOcgMaxTokens` 收窄（`contextWindow − maxTokens < 80000` → `min(131072, 上下文/4)`）。
+- **修：`neverThrow` 吞掉下游瀑布错误**。以前 `await next()` 抛的错被统一吞成 `undefined`，宿主读 `decision.kind` 变成 `Cannot read properties of undefined (reading 'kind')`，真实错误被埋。现在下游 `next()` 的错原样抛回宿主且不记 `hook-error`；瀑布型兜底原样透传 `nextResult`。
+- 新增 `tools/usage-replay.mjs`：把真机会话存档事件回放进真实 `apply()`（`session/event` 监听器、pre-step 正常/抛错下游、`foldBody` 真实消息与幂等/配对校验）。
+- 同步此前只在本机仓库的改动：`quick_ref_read` 的 `scope:"files"` 文件搜索（原生 `grep` 隐藏，词法＋本地小模型语义三组去重）、轮内折叠 `in-turn-fold`、`phase-anchor`「开启新内容」、两档子代理（`dsh_subagent_run`）、OCG 模型目录接管与用量徽标、按需披露常驻随设置页开关、折叠整条删除（清壳）等。
+- `src/client.js` 重新从 `lib/client.js` 同步，修掉两边长期不一致（之前 `src` 停在 11 月）。
+
 ## 开发与测试
 
 ```powershell
 node --version        # >=22
-npm test              # 公开仓库：预加载、轮记回填/分桶与折叠稳定锚回归
+npm test              # 公开仓库：预加载、轮记回填/分桶、折叠稳定锚与 OCG 目录回归
 node tools/fold-simulation.mjs --out <目录>  # 离线折叠流程模拟（16 个场景）
+node tools/usage-replay.mjs --last 1500     # 用本机会话存档回放真机事件（需先有 ~/.dsh/sessions）
 node build-client.mjs # 修改 src/client.js 后重建 lib/client.js
 node tools/package-zip.mjs -Zip   # 可选：按 package.json 的运行文件打包到 dist/
 ```

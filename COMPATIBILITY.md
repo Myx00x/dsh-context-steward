@@ -46,6 +46,7 @@
 - **renderer 的 `sessions.retain` facet 改名/移除**：`client-retain` 报错，Host 虽已 live 但前端每次进入仍需重建组件，现象与“没预热”类似。
 - **消息/工具准入规则变严**：注入消息被拒绝、`tools.guard` 不生效或抛错；先看 `boot.log` 的 `hook-error`/注入失败，不要只改提示词。
 - **provider 接口变化**：折叠代理流式响应解析失败、工具调用丢失、缓存字段错位；需按 provider 样本更新 `ocg-think-fix` / `proxy-fold`。
+- **模型目录 `maxTokens` 占满上下文窗口**：`dsh-compaction-basic` 的 `resolveCompactSpec` 用 `messageBudget = contextWindow − maxTokens`（默认 headroom 65536、retainRatio 0.16 ⇒ 这个差至少要 ~7.8 万）。目录里 `limit.output == limit.context` 的模型（如 OCG 的 `kimi-k3.2-flash` 1048576/1048576）若原样写进 DSH，切到它时 pre-step 会抛 `Cannot switch to …: context compaction failed: compaction-basic: … leaving no message budget`（外层 code `MODEL_SWITCH_COMPACTION_FAILED`）。本插件 `ocg-model-discovery` 用 `safeOcgMaxTokens` 把这种值收窄到 `min(131072, 上下文/4)`；自建 provider 的模型配置也要手动留出预算。
 
 ## 5. 跨平台移植说明
 

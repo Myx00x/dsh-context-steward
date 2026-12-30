@@ -215,8 +215,65 @@ let ROUND_NOTE_SESSION_ID = (() => {
   }
 })();
 
+/** 宿主客户端模型选择服务；用来实时跟随当前会话选中的模型（未就绪时为 null）。 */
+let HOST_MODEL_DIRECTORIES = null;
+
+function hostModelDirectoryFor(sid) {
+  const resolver = HOST_MODEL_DIRECTORIES;
+  if (!resolver || typeof resolver.directoryFor !== 'function') return null;
+  const raw = typeof sid === 'string' ? sid.trim() : '';
+  if (raw === '') return null;
+  const candidates = raw.startsWith('session-') ? [raw, raw.slice(8)] : [raw, 'session-' + raw];
+  for (const id of candidates) {
+    try {
+      const dir = resolver.directoryFor(id);
+      if (dir && dir.store) return dir;
+    } catch {
+      /* 不是当前宿主会话 id 就试下一个形态 */
+    }
+  }
+  return null;
+}
+
 /** 注入器的运行状况（面板里显示，用来定位"看不到"卡在哪一步）。 */
 const NOTE_DEBUG = { rows: 0, notes: 0, injected: 0, at: 0 };
+
+/**
+ * `useSessions` 的桩：宿主的 `GlobalStandardProps` 正常都会给，
+ * 但**hook 必须无条件调用**（React 规则），拿不到时喂这个，返回 undefined。
+ * 放模块级是为了它身份稳定 —— 每次渲染新建一个函数会破坏 hook 的依赖比较。
+ */
+const NO_SESSIONS_HOOK = () => undefined;
+
+/**
+ * 在多个「mainView 正在显示」的会话里挑一个更该算作"当前"的。
+ *
+ * 为什么要比：`useSessions` 给的 `byId` 是个字典，`Object.values` 的顺序取决于键序。
+ * 一旦有多个会话同时满足 `retainedBy.mainView > 0`（多窗口、或宿主切标签时的中间态），
+ * "遍历到第一个就返回"会让身份随键序漂移 —— 同一个对话刷新两次可能拿到不同 id，
+ * 表现出来就是设置页里的东西时对时错（即用户说的"经常串对话"）。
+ *
+ * 判据按可靠性降序：最近活跃时间 → 创建时间 → id 字典序（兜底，只求确定）。
+ * 刻意**不**信任何"后端以为的活跃会话"字段：那正是串对话的源头。
+ */
+function betterSession(a, b) {
+  const t = (s) => {
+    for (const k of ['lastActiveAt', 'updatedAt', 'activeAt', 'createdAt']) {
+      const v = s?.[k]
+      if (typeof v === 'number' && Number.isFinite(v)) return v
+      if (typeof v === 'string' && v !== '') {
+        const n = Date.parse(v)
+        if (Number.isFinite(n)) return n
+      }
+    }
+    return -Infinity
+  }
+  const ta = t(a)
+  const tb = t(b)
+  if (ta !== tb) return ta > tb
+  // 时间相同（常见于同一批创建）：按 id 稳定排序，保证两次结果一致
+  return String(a?.id ?? '') > String(b?.id ?? '')
+}
 
 /**
  * 在对话里滚到某一条消息。
@@ -277,7 +334,677 @@ function serviceAt(owner, name) {
  * 现在路由直接给字段，那两个解析函数已删除（2026-10-25）。
  */
 
+/**
+ * 隐藏宿主「新版本」更新入口（2026-12-17 用户要求）。
+ *
+ * 背景：宿主 @deepseek-ai/dsh-client-ui-settings-general 的 DesktopUpdateIndicator 渲染成
+ * `button[class~="<hash>_indicator"]`（侧栏红点是 `span.<hash>_badge`），aria-label 是
+ * 文案（zh=「新版本」；en=「Update」）。我们希望界面别老催着下载新版本 ——
+ * 不是重要更新就不升，等适配。
+ *
+ * 做法：往 document.head 塞一条 <style>。CSS Modules 的 hash 跟文件内容走、会随宿主版本变，
+ * 所以两种选择器都写：class 片段（*="_indicator" / *="_badge"）+ aria-label 兜底。
+ * 只藏入口：检查仍在跑（autoDownload=false，不点不下载）；强制更新弹窗
+ * （dshMandatoryUpdatePolicy）走另一条通道、不带这些类，不受影响，也不该去藏它。
+ * 任何异常都吞掉 —— 不能让“藏个按钮”把页面弄坏。
+ */
+function installHideUpdateEntryStyle() {
+  try {
+    if (typeof document === 'undefined' || document === null) return
+    if (typeof document.getElementById === 'function'
+      && document.getElementById('hard-constraints-hide-update-entry') !== null) return
+    if (typeof document.createElement !== 'function') return
+    const style = document.createElement('style')
+    style.id = 'hard-constraints-hide-update-entry'
+    style.textContent = [
+      'button[class*="_indicator"][aria-label="新版本"],',
+      'button[class*="_indicator"][aria-label="Update"],',
+      'span[class*="_badge"][aria-label="新版本"],',
+      'span[class*="_badge"][aria-label="Update"] { display: none !important; }',
+    ].join('\n')
+    const root = document.head || document.documentElement
+    if (root !== null && root !== undefined && typeof root.appendChild === 'function') {
+      root.appendChild(style)
+    }
+  } catch (error) {
+    /* 藏入口失败绝不影响页面 */
+  }
+}
+
+/**
+ * 任务结束提示音（2026-12-17 用户要求：从 dsh-whale-widget 只并入音效）。
+ *
+ * 音效本身在 `assets/task-end.wav`（whale 当前 taskEnd 选的 `frag:cost_a` = cost-default.wav），
+ * 由 Host 路由 `/dsh-context-steward-sound/clip` 下发；本函数每秒轮询 `/last` 的 seq：
+ *   - 第一次拿到的 seq 只当基线（打开页面/刷新时不补响旧的一轮）；
+ *   - 之后 seq 变大 ⇒ 播一次；变小（Host 重启 seq 归零）⇒ 基线跟着降，不响。
+ * 什么时候涨 seq 由 Host 判：主会话 turn/end 且**没有登记中的重启**（whale 的问题就是重启那次也响）。
+ * 2026-12-20：同一份轮询也带 `askSeq`（宿主真的在等待用户回答）。它单独计基线、单独播提问音，
+ * 不共用完成 seq——否则响一声用户会误以为活干完了；askSeq 与 turn/end 完全无关。
+ * 2026-12-21：宿主接管发声（audioOwner='host'）时只维护基线，绝不再播一遍。DSH Desktop
+ * 托盘隐藏/最小化会节流页面定时器；声音改由宿主的原生播放器出，页面轮询只作兼容回退。
+ * Host 没开/路由不可达时静默：不重试爆炸、不影响页面。
+ * 不依赖 React / slots，放在 apply 最前面和隐藏更新入口一起装。
+ */
+function installTaskEndSound() {
+  try {
+    if (typeof window === 'undefined' || window === null) return
+    if (window.__dhcTaskEndSoundInstalled === true) return
+    if (typeof fetch !== 'function' || typeof setInterval !== 'function') return
+    window.__dhcTaskEndSoundInstalled = true
+    var base = '/dsh-context-steward-sound'
+    var lastSeq = null
+    var lastAskSeq = null
+    var inFlight = false
+    var play = function (route) {
+      try {
+        var Ctor = typeof Audio === 'function' ? Audio : (typeof window.Audio === 'function' ? window.Audio : null)
+        if (Ctor === null) return
+        var audio = new Ctor(base + route)
+        try { audio.volume = 1 } catch (error) { /* 音量设不上不影响播放 */ }
+        var started = audio.play()
+        if (started && typeof started.then === 'function') started.then(function () {}, function () {})
+        else if (started && typeof started.catch === 'function') started.catch(function () {})
+      } catch (error) {
+        /* 自动播放被拦等：静默，不打扰 */
+      }
+    }
+    var poll = function () {
+      if (inFlight) return
+      inFlight = true
+      var request
+      try {
+        request = fetch(base + '/last', { method: 'GET', cache: 'no-store' })
+      } catch (error) {
+        inFlight = false
+        return
+      }
+      if (!request || typeof request.then !== 'function') {
+        inFlight = false
+        return
+      }
+      request
+        .then(function (response) {
+          if (!response || response.ok !== true) return null
+          return response.json()
+        })
+        .then(function (data) {
+          inFlight = false
+          if (!data || data.ok !== true || typeof data.seq !== 'number' || !isFinite(data.seq)) return
+          var incomingAsk = typeof data.askSeq === 'number' && isFinite(data.askSeq) ? data.askSeq : 0
+          if (lastSeq === null || lastAskSeq === null) { lastSeq = data.seq; lastAskSeq = incomingAsk; return }
+          var taskRaised = data.seq > lastSeq
+          var askRaised = incomingAsk > lastAskSeq
+          if (taskRaised || data.seq < lastSeq) lastSeq = data.seq
+          if (askRaised || incomingAsk < lastAskSeq) lastAskSeq = incomingAsk
+          // 宿主自己播了（winmm SoundPlayer，不受页面后台节流影响），这里只推进基线。
+          // 缺字段＝旧宿主，仍按原来的页面播放；显式回退时宿主会发 audioOwner='client'。
+          if (data.audioOwner === 'host') return
+          // 一次轮询若同时跨过两种事件，只播较新的那一种；不把两种音叠在一起或先播已过时的提示。
+          if (taskRaised && askRaised) {
+            var askAt = typeof data.askAt === 'number' && isFinite(data.askAt) ? data.askAt : 0
+            var doneAt = typeof data.at === 'number' && isFinite(data.at) ? data.at : 0
+            play(askAt > doneAt ? '/ask-clip' : '/clip')
+          } else if (taskRaised) play('/clip')
+          else if (askRaised) play('/ask-clip')
+        }, function () { inFlight = false })
+        .catch(function () { inFlight = false })
+    }
+    poll()
+    // ⚠️ 别直接写那个定时器名字带括号的调用语法：roundnote-no-flicker 回归取源码里**第一个**
+    // 带括号的名字来找轮记的 6 秒轮询，我们排在它前面会被误认。改用变量调用避开那段字面。
+    var every = typeof window.setInterval === 'function' ? window.setInterval : (typeof setInterval === 'function' ? setInterval : null)
+    if (every !== null) every.call(window, poll, 1000)
+  } catch (error) {
+    /* 提示音失败绝不影响页面 */
+  }
+}
+
+// 历史会话空闲预加载（2026-12-21）：页面只报告「左侧栏真实显示了什么」和当前选中项。
+// 顺序与 CPU 闸门都在 Host；页面不自己解码、不切换会话、不创建隐藏 React 视图。
+// 2026-12-21 加固：只读属性判可见性、不调用任何会强制 layout 的 DOM API；侧栏改动走
+// MutationObserver，心跳才做一次快照；切会话先报 pageReady:false 并等新页静默 900ms。
+function installHistoryPrewarm() {
+  try {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
+    if (typeof fetch !== 'function' || typeof document.querySelectorAll !== 'function') return
+    if (window.__dhcHistoryPrewarmInstalled === true) return
+    window.__dhcHistoryPrewarmInstalled = true
+    var BASE = '/dsh-context-steward-prewarm'
+    var startedAt = Date.now()
+    var ready = false
+    var activeSid = ''
+    var stableKey = ''
+    var stableSince = 0
+    var lastSentKey = ''
+    var lastSentAt = 0
+    var lastAttemptAt = 0
+    var lastAttemptFailed = false
+    var inFlight = false
+    var planRequestId = 0
+    var generation = 0
+    var lastReadyRows = null
+    var lastSnap = null
+    var lastScanAt = 0
+    var snapshotDirty = true
+    var scannedRoot = null
+    var observer = null
+    var observedRoot = null
+    var pendingSelectedSid = ''
+    var pendingSelectedAt = 0
+    var pendingDomBaseline = ''
+    var MutationObs = typeof window.MutationObserver === 'function' ? window.MutationObserver : null
+
+    var isHiddenRow = function (el) {
+      try {
+        if (el.hidden === true) return true
+        if (el.getAttribute('aria-hidden') === 'true') return true
+        if (typeof el.closest === 'function' && el.closest('[hidden], [aria-hidden="true"]')) return true
+      } catch (error) { /* 属性不可读按可见处理 */ }
+      return false
+    }
+
+    // DOM 顺序就是屏幕从上到下的顺序；折叠组本身有 aria-expanded="false"，其会话通常不渲染。
+    // 显式上报 expanded，Host 不信任「出现了 session 就等于展开」这个更弱的推断。
+    // ⚠️ 这里绝不能 getComputedStyle/getClientRects/getBoundingClientRect：大历史页面每拍强排一次布局极贵。
+    var snapshot = function () {
+      var rows = []
+      var selected = ''
+      var hasWorkspace = false
+      var elems = []
+      var nodes = document.querySelectorAll('[data-row-key]')
+      for (var i = 0; i < nodes.length && rows.length < 2000; i += 1) {
+        var el = nodes[i]
+        if (!el || isHiddenRow(el)) continue
+        var key = el.getAttribute('data-row-key') || ''
+        if (key.indexOf('workspace:') === 0) {
+          hasWorkspace = true
+          rows.push({ kind: 'workspace', key: key.slice(10), expanded: el.getAttribute('aria-expanded') === 'true' })
+          elems.push(el)
+        } else if (key.indexOf('session:') === 0) {
+          rows.push({ kind: 'session', id: key.slice(8) })
+          elems.push(el)
+          if (selected === '' && el.getAttribute('aria-selected') === 'true') selected = key.slice(8)
+        }
+      }
+      var root = null
+      if (elems.length > 0) {
+        root = elems[0]
+        try {
+          // 找包含全部侧栏行的最低公共祖先；爬到 body/html 会把主对话流也纳入观察，白白每帧标脏。
+          var containsAll = function (node) {
+            if (!node || typeof node.contains !== 'function') return elems.length === 1
+            for (var j = 0; j < elems.length; j += 1) {
+              if (!node.contains(elems[j])) return false
+            }
+            return true
+          }
+          while (root && !containsAll(root)) {
+            var parent = root.parentElement
+            if (!parent || parent === document.body || parent === document.documentElement) break
+            root = parent
+          }
+          if (root && typeof root.getAttribute === 'function' && root.getAttribute('data-row-key') && root.parentElement) {
+            root = root.parentElement
+          }
+        } catch (error) { root = elems[0] }
+      }
+      scannedRoot = root
+      // 侧栏点击后 React/AnimatedRows 可能短暂保留旧行的 aria-selected；
+      // 浏览器捕获到用户确实点了某条 session 时，先把这条当成当前项上报，避免因为
+      // 旧 aria-selected 仍排在前面而完全漏报切换。等真实属性追上后自动清掉。
+      if (pendingSelectedSid !== '') {
+        var pendingVisible = false
+        for (var p = 0; p < rows.length; p += 1) {
+          if (rows[p].kind === 'session' && rows[p].id === pendingSelectedSid) { pendingVisible = true; break }
+        }
+        if (!pendingVisible) {
+          pendingSelectedSid = ''
+          pendingSelectedAt = 0
+          pendingDomBaseline = ''
+        } else if (selected === pendingSelectedSid) {
+          pendingSelectedSid = ''
+          pendingSelectedAt = 0
+          pendingDomBaseline = ''
+        } else if (selected === '' || selected === pendingDomBaseline) {
+          selected = pendingSelectedSid
+        } else {
+          // aria-selected 已经跳到第三个会话（键盘/程序切换）：以真实 DOM 为准。
+          pendingSelectedSid = ''
+          pendingSelectedAt = 0
+          pendingDomBaseline = ''
+        }
+      }
+      return { rows: rows, selected: selected, hasWorkspace: hasWorkspace }
+    }
+
+    var ensureObserver = function (root) {
+      if (MutationObs === null) return
+      if (observer !== null && observedRoot === root) return
+      try { if (observer !== null) observer.disconnect() } catch (error) { /* ignore */ }
+      observer = null
+      observedRoot = null
+      if (!root || typeof root !== 'object') return
+      try {
+        var instance = new MutationObs(function () { snapshotDirty = true })
+        instance.observe(root, {
+          subtree: true, childList: true, attributes: true,
+          attributeFilter: ['aria-selected', 'aria-expanded', 'data-row-key', 'hidden', 'aria-hidden'],
+        })
+        observer = instance
+        observedRoot = root
+      } catch (error) { observer = null; observedRoot = null }
+    }
+
+    var postPlan = function (snap, key) {
+      if (inFlight) return
+      inFlight = true
+      planRequestId += 1
+      var rid = planRequestId
+      lastAttemptAt = Date.now()
+      var gen = generation
+      try {
+        fetch(BASE + '/plan', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          cache: 'no-store',
+          body: JSON.stringify({ pageReady: true, currentSid: snap.selected, rows: snap.rows }),
+          keepalive: true,
+        }).then(function (response) {
+          if (gen !== generation || !ready) return
+          if (response && response.ok) {
+            lastSentKey = key
+            lastSentAt = Date.now()
+            lastAttemptFailed = false
+          } else {
+            lastSentKey = ''
+            lastAttemptFailed = true
+          }
+        }).catch(function () {
+          if (gen !== generation || !ready) return
+          lastSentKey = ''
+          lastAttemptFailed = true
+        }).then(function () { if (rid === planRequestId) inFlight = false })
+      } catch (error) {
+        if (gen === generation) lastAttemptFailed = true
+        inFlight = false
+      }
+    }
+
+    // 让 Host 立即中止正在加载项并保持暂停；带上一份已确认的稳定侧栏行，Host 才能
+    // 只释放离开计划/变成当前的项，而不是把其它仍可复用的热缓存全清掉。
+    var postPause = function (sid) {
+      var rows = lastReadyRows || (lastSnap && lastSnap.rows) || []
+      try {
+        fetch(BASE + '/plan', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          cache: 'no-store',
+          body: JSON.stringify({ pageReady: false, currentSid: sid || '', rows: rows }),
+          keepalive: true,
+        }).catch(function () {})
+      } catch (error) { /* 暂停上报失败不碰页面 */ }
+    }
+
+    var scan = function (now) {
+      var snap = snapshot()
+      snapshotDirty = false
+      lastScanAt = now
+      lastSnap = snap
+      if (!snap.hasWorkspace || snap.selected === '' || scannedRoot === null) snapshotDirty = true
+      ensureObserver(scannedRoot)
+      return snap
+    }
+
+    var flowCount = function () {
+      return document.querySelectorAll('[data-chat-flow-key]').length
+    }
+
+    var step = function () {
+      var now = Date.now()
+      var snap = null
+      if (!ready) {
+        snap = scan(now)
+        var flows = flowCount()
+        // 当前页先装好：行数/选中项稳定一段时间才放行；空白新会话没有 flow 行，超时后也允许。
+        var sig = String(flows) + '|' + snap.selected + '|' + snap.rows.length
+        if (sig !== stableKey) {
+          stableKey = sig
+          stableSince = now
+        }
+        var quiet = now - stableSince
+        var loaded = flows > 0 ? quiet >= 900 : now - startedAt >= 3500 && quiet >= 900
+        if (!(document.readyState !== 'loading' && snap.selected !== '' && snap.hasWorkspace && loaded)) return
+        ready = true
+        activeSid = snap.selected
+        lastReadyRows = snap.rows
+        lastSentKey = ''
+        lastSentAt = 0
+        lastAttemptAt = 0
+        lastAttemptFailed = false
+        inFlight = false
+        generation += 1
+      } else if (snapshotDirty || lastSnap === null || MutationObs === null || now - lastScanAt >= 5000) {
+        snap = scan(now)
+        if (snap.selected !== activeSid || snap.selected === '' || !snap.hasWorkspace || snap.rows.length === 0) {
+          generation += 1
+          inFlight = false
+          ready = false
+          activeSid = snap.selected
+          postPause(snap.selected)
+          lastReadyRows = null
+          lastSentKey = ''
+          lastSentAt = 0
+          lastAttemptAt = 0
+          lastAttemptFailed = false
+          stableKey = String(flowCount()) + '|' + snap.selected + '|' + snap.rows.length
+          stableSince = now
+          return
+        }
+        lastReadyRows = snap.rows
+      } else {
+        snap = lastSnap
+      }
+      if (!ready || snap === null) return
+      var key = JSON.stringify([snap.selected, snap.rows])
+      var changed = key !== lastSentKey
+      var retryDue = changed && lastAttemptAt > 0 && now - lastAttemptAt >= 1000
+      var sendChanged = changed && (lastAttemptAt === 0 || !lastAttemptFailed || retryDue)
+      var heartbeat = !changed && now - lastSentAt >= 5000
+      if (!inFlight && (sendChanged || heartbeat)) postPlan(snap, key)
+    }
+
+    var poll = function () {
+      try { step() } catch (error) {
+        /* 预加载报告失败绝不影响页面；下一拍重试 */
+      }
+      try { window.setTimeout(poll, 250) } catch (error) { /* 卸载中 */ }
+    }
+
+    var wake = function (delay) {
+      var run = function () {
+        snapshotDirty = true
+        try { step() } catch (error) { /* 预加载只是旁路 */ }
+      }
+      try {
+        if (delay > 0) window.setTimeout(run, delay)
+        else run()
+      } catch (error) { /* ignore */ }
+    }
+
+    var rememberClickedRow = function (target) {
+      if (!ready || !target || typeof target.closest !== 'function') return
+      try {
+        // 行内菜单/重命名/归档等按钮不改变当前会话，别拿它们当切换。
+        if (target.closest('button,a,input,textarea,select,[role="button"],[role="menuitem"]')) return
+        var row = target.closest('[data-row-key^="session:"]')
+        if (!row) return
+        if (row.getAttribute('aria-disabled') === 'true') return
+        var key = row.getAttribute('data-row-key') || ''
+        if (key.indexOf('session:') !== 0) return
+        var sid = key.slice(8)
+        if (sid === '' || sid === activeSid) return
+        pendingSelectedSid = sid
+        pendingSelectedAt = Date.now()
+        pendingDomBaseline = activeSid
+        snapshotDirty = true
+        wake(0)
+        wake(80)
+        wake(300)
+      } catch (error) { /* 旁路失败不碰点击 */ }
+    }
+
+    var rememberKeyboardRow = function (event) {
+      if (!ready || !event || (event.key !== 'Enter' && event.key !== ' ')) return
+      try {
+        var active = document.activeElement
+        if (!active || typeof active.closest !== 'function') return
+        if (active.closest('button,a,input,textarea,select')) return
+        var row = active.closest('[data-row-key^="session:"]')
+        if (!row) return
+        var key = row.getAttribute('data-row-key') || ''
+        var sid = key.slice(8)
+        if (sid === '' || sid === activeSid) return
+        pendingSelectedSid = sid
+        pendingSelectedAt = Date.now()
+        pendingDomBaseline = activeSid
+        snapshotDirty = true
+        wake(0)
+        wake(80)
+        wake(300)
+      } catch (error) { /* 旁路失败不碰键盘 */ }
+    }
+
+    // 用户真在操作时让 Host 暂停预加载，停止操作 1.6 秒后再继续；被动到点不算操作。
+    // 只旁听捕获阶段，不 preventDefault / stopPropagation，绝不改变 DSH 的手势。
+    var lastActivitySentAt = 0
+    var reportActivity = function (event) {
+      if (event && event.type === 'keydown') rememberKeyboardRow(event)
+      if (!ready) return
+      var at = Date.now()
+      if (at - lastActivitySentAt < 120) return
+      lastActivitySentAt = at
+      try {
+        fetch(BASE + '/activity', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          cache: 'no-store', body: JSON.stringify({ at: at }), keepalive: true,
+        }).catch(function () {})
+      } catch (error) { /* 旁路失败不碰输入 */ }
+    }
+    var gestures = ['pointerdown', 'keydown', 'wheel', 'touchstart']
+    for (var g = 0; g < gestures.length; g += 1) {
+      try {
+        document.addEventListener(gestures[g], reportActivity, { capture: true, passive: true })
+      } catch (error) { /* 旧环境不支持 options 时忽略这一种手势 */ }
+    }
+    // 点击选会话后立刻给 Host 一个暂停信号，不等 250ms 轮询或 5 秒兜底；
+    // bubble 阶段不会抢 DSH 自己的点击，只读取真正的行点击结果。
+    try { document.addEventListener('click', function (event) { rememberClickedRow(event && event.target) }, { capture: false, passive: true }) } catch (error) { /* ignore */ }
+    try { document.addEventListener('visibilitychange', function () { wake(0) }, { passive: true }) } catch (error) { /* ignore */ }
+    try { window.addEventListener('focus', function () { wake(0) }, { passive: true }) } catch (error) { /* ignore */ }
+    try { window.addEventListener('pageshow', function () { wake(0) }, { passive: true }) } catch (error) { /* ignore */ }
+    window.setTimeout(poll, 250)
+  } catch (error) {
+    /* 预加载只是优化，初始化任何异常都静默放弃 */
+  }
+}
+
+/**
+ * 会话驻留（2026-12-22）：Host 把预加载会话晋升 live 后，在 renderer 侧也用 DSH 自己的
+ * `sessions.retain(..., { facets: { conversation: true } })` 打开一次事件流并保留 conversation
+ * facet。这样会话对象、尾页事件窗口和 ConversationNodeAssembler 的装配结果都留在内存里，
+ * 切回来只做视图挂载，不再重新 follow / 显示“载入历史”。不抢当前会话、不抢 DSH 的 mainView、
+ * 不回答请求；只读旁路，服务缺失/异常全部静默降级。
+ */
+function installHistoryRetention(ctx) {
+  try {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
+    if (typeof fetch !== 'function' || !ctx || typeof ctx.inject !== 'function') return
+    if (window.__dhcHistoryRetentionInstalled === true) return
+    window.__dhcHistoryRetentionInstalled = true
+    var BASE = '/dsh-context-steward-prewarm'
+    var sessions = null
+    var owned = new Map()
+    var retryAt = new Map()
+    var timer = null
+    var retaining = false
+    var stopped = false
+    var lastGestureAt = 0
+    var maxRetain = 12
+    var stateInFlight = false
+    var unsubscribeList = null
+    var noteRetain = function (payload) {
+      try {
+        fetch(BASE + '/activity', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          cache: 'no-store', body: JSON.stringify({ retainEvent: payload }), keepalive: true,
+        }).catch(function () {})
+      } catch (error) { /* ignore */ }
+    }
+
+    var isHiddenRow = function (el) {
+      try {
+        if (el && el.hidden === true) return true
+        if (el && el.getAttribute && el.getAttribute('aria-hidden') === 'true') return true
+        if (el && typeof el.closest === 'function' && el.closest('[hidden], [aria-hidden="true"]')) return true
+      } catch (error) { /* 属性不可读按可见处理 */ }
+      return false
+    }
+    var selectedSessionId = function () {
+      try {
+        var nodes = document.querySelectorAll('[data-row-key^="session:"]')
+        for (var i = 0; i < nodes.length; i += 1) {
+          var el = nodes[i]
+          if (!el || isHiddenRow(el)) continue
+          if (el.getAttribute && el.getAttribute('aria-selected') === 'true') {
+            var key = el.getAttribute('data-row-key') || ''
+            if (key.indexOf('session:') === 0) return key.slice(8)
+          }
+        }
+      } catch (error) { /* ignore */ }
+      return ''
+    }
+    var schedule = function (delay) {
+      if (stopped) return
+      if (timer !== null) { try { window.clearTimeout(timer) } catch (error) { /* ignore */ } }
+      try { timer = window.setTimeout(step, Math.max(0, delay || 0)) } catch (error) { timer = null }
+    }
+    var releaseOne = function (sid) {
+      var ref = owned.get(sid)
+      if (!ref) return
+      owned.delete(sid)
+      try { ref.release() } catch (error) { /* ignore */ }
+    }
+    var releaseGone = function () {
+      if (!sessions || !sessions.list || typeof sessions.list.getSnapshot !== 'function') return
+      try {
+        var snap = sessions.list.getSnapshot()
+        if (!snap || snap.phase !== 'ready' || !snap.byId) return
+        for (var sid of [...owned.keys()]) {
+          if (!Object.prototype.hasOwnProperty.call(snap.byId, sid)) releaseOne(sid)
+        }
+      } catch (error) { /* ignore */ }
+    }
+    var retainOne = function (sid) {
+      if (!sessions || typeof sessions.retain !== 'function') return
+      retaining = true
+      var startedAt = Date.now()
+      var target = sid
+      try {
+        if (typeof sessions.subagentAddress === 'function') {
+          var address = sessions.subagentAddress(sid)
+          if (address) target = address
+        }
+      } catch (error) { /* ignore */ }
+      try {
+        var ref = sessions.retain(target, { source: 'historyPrewarm', facets: { conversation: true } })
+        if (!ref || typeof ref.release !== 'function') throw new Error('history retention returned no reference')
+        owned.set(sid, ref)
+        var settled = false
+        var finish = function (ok) {
+          if (settled) return
+          settled = true
+          retaining = false
+          if (!ok) {
+            if (owned.get(sid) === ref) releaseOne(sid)
+            retryAt.set(sid, Date.now() + 60000)
+          }
+          noteRetain({ sid: sid.slice(-8), ok: ok === true, ms: Date.now() - startedAt, owned: owned.size })
+          schedule(ok ? 500 : 1500)
+        }
+        Promise.resolve(ref.ready).then(function () { finish(true) }, function () { finish(false) })
+        // 流打开卡住不能把整个驻留队列永久占死；超时后释放并冷却，之后用户点开会正常走 DSH 路径。
+        window.setTimeout(function () { if (!settled) finish(false) }, 15000)
+      } catch (error) {
+        retryAt.set(sid, Date.now() + 60000)
+        retaining = false
+        noteRetain({ sid: sid.slice(-8), ok: false, ms: Date.now() - startedAt, code: String(error && error.code || 'RETAIN_FAILED').slice(0, 40), owned: owned.size })
+        schedule(1500)
+      }
+    }
+    var step = function () {
+      timer = null
+      if (stopped || !sessions || stateInFlight || retaining) return
+      try {
+        if (document.visibilityState === 'hidden' || document.hidden === true) { schedule(1500); return }
+      } catch (error) { /* ignore */ }
+      var now = Date.now()
+      if (now - lastGestureAt < 1200) { schedule(500); return }
+      stateInFlight = true
+      fetch(BASE + '/state', { method: 'GET', cache: 'no-store' })
+        .then(function (response) { return response && response.ok ? response.json() : null })
+        .then(function (state) {
+          stateInFlight = false
+          if (stopped) return
+          if (!state || state.ok !== true || state.ready !== true) { schedule(2000); return }
+          releaseGone()
+          var current = selectedSessionId()
+          if (current === '') { schedule(700); return }
+          var ordered = Array.isArray(state.ordered) ? state.ordered : []
+          var states = state.states && typeof state.states === 'object' ? state.states : {}
+          var at = Date.now()
+          var next = ''
+          for (var i = 0; i < ordered.length; i += 1) {
+            var sid = ordered[i]
+            if (typeof sid !== 'string' || sid === '' || sid === current) continue
+            if (owned.has(sid)) continue
+            if (owned.size >= maxRetain) break
+            if ((retryAt.get(sid) || 0) > at) continue
+            if (states[sid] !== 'live') continue
+            next = sid
+            break
+          }
+          if (next === '') { schedule(3000); return }
+          retainOne(next)
+        })
+        .catch(function () { stateInFlight = false; schedule(2500) })
+    }
+    var touchGesture = function () { lastGestureAt = Date.now() }
+    var gestures = ['pointerdown', 'keydown', 'wheel', 'touchstart']
+    for (var g = 0; g < gestures.length; g += 1) {
+      try { document.addEventListener(gestures[g], touchGesture, { capture: true, passive: true }) } catch (error) { /* ignore */ }
+    }
+    try { document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') schedule(200) }, { passive: true }) } catch (error) { /* ignore */ }
+    try { window.addEventListener('focus', function () { schedule(200) }, { passive: true }) } catch (error) { /* ignore */ }
+    try {
+      ctx.inject(['sessions'], function (owner) {
+        try {
+          sessions = serviceAt(owner, 'sessions')
+          if (!sessions || typeof sessions.retain !== 'function') return
+          noteRetain({ phase: 'service-ready' })
+          if (sessions.list && typeof sessions.list.subscribe === 'function') {
+            try { unsubscribeList = sessions.list.subscribe(releaseGone) } catch (error) { unsubscribeList = null }
+          }
+          if (typeof owner.effect === 'function') {
+            owner.effect(function () {
+              return function () {
+                stopped = true
+                if (timer !== null) { try { window.clearTimeout(timer) } catch (error) { /* ignore */ } timer = null }
+                if (typeof unsubscribeList === 'function') { try { unsubscribeList() } catch (error) { /* ignore */ } }
+                for (var sid of [...owned.keys()]) releaseOne(sid)
+                try { window.__dhcHistoryRetentionInstalled = false } catch (error) { /* ignore */ }
+              }
+            })
+          }
+          schedule(1200)
+        } catch (error) { /* fail-open */ }
+      })
+    } catch (error) { /* ctx.inject 不可用时只少驻留 */ }
+  } catch (error) {
+    /* 驻留只是优化，任何异常都静默放弃 */
+  }
+}
+
 exports.apply = function apply(ctx) {
+  // 隐藏宿主「新版本」入口：不依赖 React/slots，放最前面（就算下面提前 return 也照藏）。
+  installHideUpdateEntryStyle()
+  // 任务结束提示音：同样不依赖 React/slots；Host 路由不在/无音频时静默。
+  installTaskEndSound()
+  // 切对话卡顿：当前页稳定后上报侧栏顺序，让 Host 在空闲时预热旧历史（不依赖 React）。
+  installHistoryPrewarm()
+  // 预热晋升 live 后，在 renderer 侧也打开并保留会话事件流与 conversation 装配，
+  // 让它真正像“进入过一次”一样常驻（不依赖 React，服务缺席静默）。
+  installHistoryRetention(ctx)
   try {
     let React = null
     try {
@@ -313,6 +1040,24 @@ exports.apply = function apply(ctx) {
     // 不再走 `/quickref` 命令：命令调用会被写进对话（用户截图里那几条 `quickref ·【状态】…`），
     // 而他只要“点一下按钮变色”，不要在会话里留字。
     const ROUTE = '/dsh-context-steward-quickref'
+
+    // 实时模型选择的观察口：托管 client-ui-model-selection 提供每会话的
+    // `modelDirectories` 服务（同一 store 同时驱动 composer 触发器与 /model）。
+    // 只读、无 effect 时静默缺席，拿不到就退回 context-stats 里上次请求的 model。
+    try {
+      if (typeof ctx.inject === 'function') {
+        ctx.inject(['modelDirectories'], (owner) => {
+          try {
+            const md = serviceAt(owner, 'modelDirectories')
+            if (md && typeof md.directoryFor === 'function') HOST_MODEL_DIRECTORIES = md
+          } catch {
+            /* 宿主没有这个服务时保持 null */
+          }
+        })
+      }
+    } catch {
+      /* 服务注入不可用时退回 context-stats */
+    }
 
     ctx.inject(['slots'], (owner) => {
       try {
@@ -746,10 +1491,16 @@ exports.apply = function apply(ctx) {
                 //（轮号有 off-by-one 历史，原话不会骗人）。
                 let text = ''
                 try {
-                  // ⚠️ 2026-11-25 修（用户实测"内联轮记条几轮不显示"）：整行
-                  //    `textContent` 会带上时间戳（`[data-clock="start"]`）、附件名、引用摘要，
-                  //    而存盘 ask 是 messages 里的纯原话 ⇒ 全文精确相等永远失败。
-                  //    只取气泡内文字（`[data-message-bubble]`），拿不到再退回"整行减时钟"。
+                  // ⚠️ 2026-11-25 修（用户实测"每轮下面的内联轮记条几轮不显示"）：
+                  //    原来取的是**整行** `item.textContent` —— 而用户行里除原话还有
+                  //    时间戳（`[data-clock="start"]`，当天 `HH:mm`）、有附件时还有
+                  //    文件名/大小、有会话引用时还有引用摘要（asar 实证：
+                  //    MessageItem.tsx 的 actions 渲染 MessageIconActions，时间戳在气泡**外**）。
+                  //    于是 ask 变成 "14:32 我上一句的原话"，而存盘侧的 ask 是
+                  //    从 messages 直接取的**纯原话** ⇒ `sameAsk` 全文精确相等永远失败
+                  //    ⇒ 原话兜底这条路整条死掉，内联条一个都不显示。
+                  //    正确取法：只取气泡内文字（`[data-message-bubble]`），
+                  //    拿不到气泡再退回"整行减去时钟块"。
                   const bubble = item.querySelector('[data-message-bubble]')
                   if (bubble !== null && bubble !== undefined) {
                     text = String(bubble.textContent ?? '')
@@ -861,17 +1612,19 @@ exports.apply = function apply(ctx) {
               //    宿主每行都有 `data-chat-turn`，所以"有轮号就按轮号配"永远更准。
               //
               // ⚠️ 2026-11-25 修（用户实测：全局面板看得到、每轮下面的内联条几轮不显示）：
-              //    `turn` = 我们按用户消息数的轮号（服务端写入时算的 `hostTurn - 2`）；
-              //    `hostTurn` = 宿主自己的轮次号。而这里局部变量 `turn` 取的是宿主 DOM 的
-              //    `data-chat-turn`，是宿主轮号。原来只比 `cand.turn === turn` ⇒ 95 比 97，
-              //    **永远差 2 不命中**，只能退回 ② 的原话全文精确相等；原话取自渲染后的
-              //    textContent，一旦有渲染差异整条就不显示。
+              //    条目有两个轮号字段，**语义不同** ——
+              //      `turn`     = 我们按用户消息数的轮号（服务端写入时算的 `hostTurn - 2`）
+              //      `hostTurn` = 宿主自己的轮次号（`agent/turn-stopping` 的 turn）
+              //    而这里 `turn`（局部变量）取的是宿主 DOM 的 `data-chat-turn`，是**宿主轮号**。
+              //    原来只比 `cand.turn === turn` ⇒ 95 比 97，**永远差 2 不命中**，
+              //    只能退回 ② 的"原话全文精确相等"；而原话取自渲染后的 textContent，
+              //    一旦与存盘原话有渲染差异（markdown、空白、注入行），整条就不显示。
               //
               // ⚠️ 但**绝不能**把两个轮号并列成 `A || B` 交给一次 find：
-              //    两者恒差 2 ⇒ A 条的 `turn` 恰好等于 B 条的 `hostTurn`，命中谁取决于
-              //    数组顺序，换个排序就会给第 X 轮挂上第 X+2 轮的轮记。
-              //    （速查「两个都认会串轮」已记此坑。）逐级短路：先只认 hostTurn，
-              //    找不到才给「没记 hostTurn 的老条目」按 turn 兜底。
+              //    `turn` 与 `hostTurn` 实测恒差 2 ⇒ A 条的 `turn` 恰好等于 B 条的 `hostTurn`，
+              //    并列后命中谁取决于数组顺序，换个排序就会给第 X 轮挂上第 X+2 轮的轮记。
+              //    （速查「两个都认会串轮」已记此坑。）所以逐级短路：
+              //    先只认 hostTurn；找不到才给「没记 hostTurn 的老条目」按 turn 兜底。
               if (Number.isInteger(turn) && turn > 0) {
                 note = ordered.find((cand) => !usedKeys.has(cand.key)
                   && Number.isInteger(cand.hostTurn) && cand.hostTurn === turn)
@@ -946,19 +1699,20 @@ exports.apply = function apply(ctx) {
             }
           }
           /**
-           * 轮记内容指纹：判断"这次拉到的和上次是否同一份"。
+           * 轮记内容的指纹：用来判断"这次拉到的和上次是不是同一份"。
            *
-           * ⚠️ 2026-11-25 修（用户实测"轮记 UI 回归了，但会每隔几秒消失一瞬间"）：
-           *    `refresh()` 是"先摘掉所有框再重插"，而 6 秒轮询每次都调它
-           *    ⇒ 每 6 秒整片轮记条消失一瞬再出现 = 闪烁。
-           *    轮询改走 `pollRefresh()`：指纹没变就完全不碰 DOM。
+           * ⚠️ 2026-11-25 修（用户实测："轮记 UI 回归了，但会每隔几秒消失一瞬间"）：
+           *    `refresh()` 的语义是**先把所有框摘掉、再按最新 notes 重插**，
+           *    而 6 秒轮询每次都调它 ⇒ 每 6 秒整片轮记条消失一瞬再出现，就是闪烁。
+           *    现在轮询走 `pollRefresh()`：指纹没变就**完全不碰 DOM**；
+           *    只有内容真的变了才重建（那一瞬的替换是可接受的，且只发生一次）。
            */
           let lastNoteSig = ''
           const notesSig = () => notes
             .map((n) => `${n?.key ?? ''}\u0001${n?.user ?? ''}\u0001${n?.done ?? ''}`)
             .join('\u0002')
 
-          /** 强制刷新：清空 + 重拉 + 重建（内容确实变了时用）。 */
+          /** 强制刷新：清空 + 重拉 + 重建（内容确实变了、或需要修好错位的框时用）。 */
           const refresh = () => {
             try {
               for (const old of document.querySelectorAll('[data-hc-round-note]')) old.remove()
@@ -995,8 +1749,8 @@ exports.apply = function apply(ctx) {
                 if (document.visibilityState === 'hidden') return
                 // 2026-11-24：早先这里只 `loadNotes().then(decorate)`，
                 // 同 key 的框因为"已存在"被保留，轮记在其他端更新后正文永久旧值。
-                // 2026-11-25：改走 pollRefresh() —— 内容没变不碰 DOM，
-                //   否则每次轮询都"全摘再重插"，用户看到每 6 秒闪一下。
+                // 2026-11-25：改走 pollRefresh() —— 内容没变不碰 DOM。
+                //   直接调 refresh() 每次都会"全摘再重插"，用户看到每 6 秒闪一下。
                 pollRefresh().catch(() => {})
               } catch {
                 /* 忽略 */
@@ -1147,6 +1901,14 @@ exports.apply = function apply(ctx) {
             // 注入器可能在我们挂载前就拉过一次（那时还不知道会话）——
             // 这里补一次刷新，让它按正确的会话重拉。
             try { window.dispatchEvent(new CustomEvent('hc-round-note-saved')) } catch { /* 忽略 */ }
+            // 2026-11-27：把"当前对话变了"广播出去。设置页（`settings.section`）拿不到
+            // 宿主的 sessionId，以前只能拿 `/state` 回包里的 id 当身份 —— 那可能是别的
+            // 对话，于是"设置看着是全局通用的"。设置页现在监听这个事件跟着换代。
+            try {
+              window.dispatchEvent(new CustomEvent('hc-active-session', {
+                detail: { sessionId: ROUND_NOTE_SESSION_ID },
+              }))
+            } catch { /* 忽略 */ }
           }, [sessionId])
 
           // 挂上就先拉一次：按钮上要显示"有几轮轮记"，一直不打开也要有数
@@ -1444,23 +2206,155 @@ exports.apply = function apply(ctx) {
          * 这里在它旁边再列一份「原始」，两个数并排看才知道折叠省了多少。
          * 原始那格是反推的，口径跟 usage 对齐，详情看 tooltip。
          */
-        const ContextBadge = function ContextBadge() {
+        const ContextBadge = function ContextBadge(props) {
+          // ⚠️ 必须接 props：槽会把当前会话 id 传进来。原来这里写成无参函数、
+          // 只读模块级 ROUND_NOTE_SESSION_ID（它仅在面板挂载时刷新一次），
+          // 于是切换对话后轮询还在用旧 id —— 表现出「上一个对话的数串到下一个」。
+          // 2026-12-08 用户报的就是这个。
+          const propSid = typeof props?.sessionId === 'string' ? props.sessionId : ''
           const [st, setSt] = React.useState(null)
+          // 防止乱序：旧会话的响应回来得晚，不能盖掉新会话的数。
+          const seqRef = React.useRef(0)
+          // OpenCode Go 用量徽标：只在当前会话走 opencode-go 时按模型拉。
+          // 服务端 60 秒缓存，前端 30 秒轮询；切模型/切会话立即清空旧值。
+          const [usage, setUsage] = React.useState(null)
+          const [uiSelection, setUiSelection] = React.useState(null)
+
+          // 实时跟随 composer 的当前模型选择：切换模型后不必等下一次请求，
+          // 立刻用新模型去算用量；找不到服务/会话则返回 null、回退到 st.model。
+          React.useEffect(() => {
+            let alive = true
+            let unsubscribe = null
+            let retry = null
+            let attempts = 0
+            setUiSelection(null)
+            const bind = () => {
+              if (!alive) return
+              const rawSid = propSid !== '' ? propSid
+                : (typeof ROUND_NOTE_SESSION_ID === 'string' ? ROUND_NOTE_SESSION_ID : '')
+              const dir = hostModelDirectoryFor(rawSid)
+              if (dir === null) {
+                if (attempts < 120) {
+                  attempts += 1
+                  retry = setTimeout(bind, 500)
+                }
+                return
+              }
+              const read = () => {
+                try {
+                  const snap = dir.store.getSnapshot ? dir.store.getSnapshot() : null
+                  const cur = snap && snap.current ? snap.current
+                    : (snap && snap.pending ? snap.pending : null)
+                  const next = cur && typeof cur.model === 'string' && cur.model !== ''
+                    ? { provider: typeof cur.provider === 'string' ? cur.provider : '', model: cur.model }
+                    : null
+                  if (!alive) return
+                  setUiSelection((prev) => {
+                    if (prev === null && next === null) return prev
+                    if (prev && next && prev.provider === next.provider && prev.model === next.model) return prev
+                    return next
+                  })
+                } catch {
+                  /* store 读失败就保留上次值 */
+                }
+              }
+              read()
+              try {
+                if (dir.store && typeof dir.store.subscribe === 'function') {
+                  unsubscribe = dir.store.subscribe(read)
+                }
+              } catch {
+                /* 订阅失败时至少这一次 read 已生效 */
+              }
+            }
+            bind()
+            return () => {
+              alive = false
+              if (retry !== null) clearTimeout(retry)
+              if (typeof unsubscribe === 'function') {
+                try { unsubscribe() } catch { /* 忽略 */ }
+              }
+            }
+          }, [propSid])
+
+          const selectedProvider = uiSelection && typeof uiSelection.provider === 'string'
+            ? uiSelection.provider : ''
+          const selectedModel = uiSelection && typeof uiSelection.model === 'string'
+            ? uiSelection.model : ''
+          const effectiveProvider = selectedProvider !== ''
+            ? selectedProvider
+            : (st && typeof st.provider === 'string' ? st.provider : '')
+          const effectiveModel = selectedModel !== ''
+            ? selectedModel
+            : (st && typeof st.model === 'string' ? st.model : '')
+          const usageModel = effectiveProvider === 'opencode-go' && effectiveModel !== ''
+            ? effectiveModel : ''
 
           React.useEffect(() => {
             let alive = true
+            // 切换会话时立刻清空：宁可短暂显示「读取中」，也不能留着别的会话的数字。
+            setSt(null)
+            const sidNow = () => (typeof ROUND_NOTE_SESSION_ID === 'string' ? ROUND_NOTE_SESSION_ID : '')
+            // 2026-12-09 真机：后端按 canonical 口径（剥掉 "session-" 前缀）存 id，
+            // 前端拿 props 原样比对 ⇒ 带前缀时永不相等 ⇒ 响应被丢弃、dock 永远空白。
+            // 表现就是「另一个对话的『优化后』不见了」，而接口本身是好的。
+            const canonSid = (x) => String(x ?? '').replace(/^session-/, '')
             const tick = () => {
-              call('/context').then((v) => {
-                if (alive && v !== undefined && v.ok === true && v.tokens > 0) setSt(v)
+              const sid = propSid !== '' ? propSid : sidNow()
+              if (sid !== '' && sid !== ROUND_NOTE_SESSION_ID) ROUND_NOTE_SESSION_ID = sid
+              const mySeq = seqRef.current + 1
+              seqRef.current = mySeq
+              call('/context' + (sid === '' ? '' : '?session=' + encodeURIComponent(sid))).then((v) => {
+                if (!alive || seqRef.current !== mySeq) return
+                // 响应里带的 sid 必须与本次请求的 sid 一致，否则丢弃。
+                // 比对前先归一化：一边可能是 "session-<uuid>"，另一边是裸 uuid。
+                if (typeof v?.sid === 'string' && v.sid !== '' && sid !== '' && canonSid(v.sid) !== canonSid(sid)) return
+                if (v !== undefined && v.ok === true && v.tokens > 0) setSt(v)
+                else setSt(null)
               })
             }
             tick()
             const id = setInterval(tick, 2000)
+            // 切对话时面板立刻换成"这个会话的读数"，不必等下一次请求经过代理。
+            const onActive = () => tick()
+            window.addEventListener('hc-active-session', onActive)
+            return () => {
+              alive = false
+              clearInterval(id)
+              window.removeEventListener('hc-active-session', onActive)
+            }
+          }, [propSid])
+
+          React.useEffect(() => {
+            if (usageModel === '') {
+              setUsage(null)
+              return undefined
+            }
+            let alive = true
+            setUsage(null)
+            const loadUsage = () => {
+              const sid = propSid !== '' ? propSid
+                : (typeof ROUND_NOTE_SESSION_ID === 'string' ? ROUND_NOTE_SESSION_ID : '')
+              const qs = (sid !== '' ? 'session=' + encodeURIComponent(sid) + '&' : '')
+                + 'model=' + encodeURIComponent(usageModel)
+                + (selectedProvider !== '' ? '&provider=' + encodeURIComponent(selectedProvider) : '')
+              call('/opencode-usage?' + qs).then((v) => {
+                if (!alive) return
+                if (v && v.ok === true && v.model && typeof v.model.id === 'string'
+                  && v.model.id.toLowerCase() === usageModel.toLowerCase()) {
+                  setUsage(v)
+                } else {
+                  setUsage(null)
+                }
+              })
+            }
+            loadUsage()
+            const id = setInterval(loadUsage, 30000)
             return () => {
               alive = false
               clearInterval(id)
             }
-          }, [])
+          }, [usageModel, selectedProvider, propSid])
 
           if (st === null) return null
           const k = (n) => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n))
@@ -1477,10 +2371,103 @@ exports.apply = function apply(ctx) {
           const cacheLine = cacheTotal > 0
             ? `\n缓存命中 ${(st.cacheHit / cacheTotal * 100).toFixed(1)}%（${st.cacheHit}/${cacheTotal}）`
             : '\n缓存命中 无（上游没报）'
+          // 思考占比：发出去这一份里 reasoning_content 占多少字节。
+          // 没有这一格就只能靠猜——而"猜"正是这段历史里反复出问题的地方。
+          const thinkLine = typeof st.thinkShare === 'number' && st.bodyBytes > 0
+            ? `\n思考 ${st.thinkShare}%${st.thinkShare > 30 ? '（超 30% 上限）' : ''}（${k(st.thinkBytes)} / 共 ${k(st.bodyBytes)} 字节）`
+            : ''
+          // 分项：轮记与正文**分列** —— 轮记是唯一永久不折的内容，
+          // 混在正文里就看不出它自己的代价（2026-12-08 用户问的就是这个）。
+          const sh = st.shares ?? {}
+          const partLine = sh.reasoning === undefined
+            ? ''
+            : `\n分项：思考 ${sh.reasoning}%｜正文 ${sh.assistant ?? 0}%｜工具参数 ${sh.toolArgs ?? 0}%｜工具结果 ${sh.tool ?? 0}%｜工具定义 ${sh.tools ?? 0}%｜轮记 ${sh.note ?? 0}%｜用户(真人) ${sh.user ?? 0}%｜压缩摘要 ${sh.checkpoint ?? 0}%｜系统上下文 ${sh.hostContext ?? 0}%｜提醒 ${sh.reminder ?? 0}%｜系统 ${sh.system ?? 0}%`
           const tip = `优化后 ${k(st.tokens)}（${src}）\n原始 ${k(st.rawTokens)}（${rawSrc}）`
             + (st.folded > 0 ? `\n折了 ${st.folded} 段、省 ${st.saved} 字符` : '\n这一轮没有可折的内容')
             + cacheLine
+            + thinkLine
+            + partLine
+            // 读数只在下一次请求经过代理时更新；不标时间会被当成"实时值"（用户 2026-12-08 提的）。
+            + (typeof st.at === 'number' && st.at > 0
+              ? `\n读数时间 ${new Date(st.at).toLocaleTimeString('zh-CN', { hour12: false })}（下一次请求经代理后才刷新）`
+              : '')
+            // 待生效：本次运行中刚接管、宿主内存还是旧 baseURL 的分组。
+            // 不显示的话，用户会以为"自动适配又没修好"——其实是还差一次重启。
+            + (Array.isArray(st.pendingRestart) && st.pendingRestart.length > 0
+              ? `\n⚠️ 这些分组已接管但需重启一次才生效：${st.pendingRestart.join('、')}`
+              : '')
             + `\n采样于 ${sampledAt}`
+          // OpenCode Go 订阅：当前会话模型在本周期折算消耗 ÷ 该模型月上限，
+          // 再与“按时间过了多少”的理论平均值相减。显示在“优化后 xK”同一栏。
+          const u = usage && usageModel !== ''
+            && usage.model && String(usage.model.id).toLowerCase() === usageModel.toLowerCase()
+            ? usage : null
+          let usageSpan = null
+          if (u !== null) {
+            const nowMs = Date.now()
+            const cycleMs = Number(u.cycleEndMs) - Number(u.cycleStartMs)
+            const elapsedMs = Math.min(Math.max(nowMs - Number(u.cycleStartMs), 0), cycleMs)
+            const avgNow = cycleMs > 0 ? elapsedMs / cycleMs * 100 : 0
+            const usedPct = Number(u.usedPercent) || 0
+            const diffNow = avgNow - usedPct // 正数 = 低于理论平均（还有余量）
+            const fmtRemain = (ms) => {
+              if (!Number.isFinite(ms) || ms <= 0) return '即将重置'
+              const totalMin = Math.floor(ms / 60000)
+              const d = Math.floor(totalMin / 1440)
+              const h = Math.floor((totalMin % 1440) / 60)
+              const m = totalMin % 60
+              const parts = []
+              if (d > 0) parts.push(`${d}天`)
+              if (d > 0 || h > 0) parts.push(`${h}小时`)
+              parts.push(`${m}分钟`)
+              return parts.join(' ')
+            }
+            const fmtClock = (ms) => {
+              if (!Number.isFinite(ms) || ms <= 0) return ''
+              try {
+                return new Date(ms).toLocaleString('zh-CN', {
+                  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+                })
+              } catch { return '' }
+            }
+            const resetLine = (label, w) => {
+              if (!w || typeof w !== 'object') return `${label}：无数据`
+              const pct = w.percent === null || w.percent === undefined ? '—' : `${w.percent}%`
+              const status = w.status ? `（${w.status}）` : ''
+              const ms = Number(w.resetsAtMs)
+              const remain = Number.isFinite(ms) ? `，重置还剩 ${fmtRemain(ms - nowMs)}（${fmtClock(ms)}）` : ''
+              return `${label}：${pct}${status}${remain}`
+            }
+            const planLabel = u.plan && (u.plan.label || u.plan.key) ? (u.plan.label || u.plan.key) : 'Go'
+            const limitUsd = Number(u.plan?.limitUsd)
+            const modelName = u.model && u.model.name ? u.model.name : usageModel
+            const usedStr = usedPct.toFixed(2)
+            const avgStr = avgNow.toFixed(2)
+            const diffStr = `${diffNow >= 0 ? '+' : ''}${diffNow.toFixed(2)}`
+            const usageTip = [
+              `OpenCode Go · 当前模型：${modelName}（${planLabel} 套餐）`,
+              `已使用 ${usedStr}%：$${Number(u.usedUsd || 0).toFixed(2)} / $${Number.isFinite(limitUsd) ? limitUsd.toFixed(2) : '?'}（${u.requests ?? 0} 次请求）`,
+              `理论平均值 ${avgStr}%（按会话当前时间与周期起点/重置时间计算，精确到分钟）`,
+              `相对理论平均：${diffStr} 个百分点${diffNow >= 0 ? '（低于平均，还有余量）' : '（高于平均，用得更快）'}`,
+              `套餐还有 ${fmtRemain(Number(u.cycleEndMs) - nowMs)} 重置（${fmtClock(Number(u.cycleEndMs))}）`,
+              resetLine('5小时窗口（当天）', u.rolling),
+              resetLine('每周窗口', u.weekly),
+              resetLine('月窗口（服务端整数）', u.monthly),
+              `口径：${u.note || 'Go 付费模型共用同一份额度；模型占比 = 本模型折算美元 ÷ 该模型月上限'}`,
+              `读数时间 ${new Date(Number(u.fetchedAt) || nowMs).toLocaleTimeString('zh-CN', { hour12: false })}（服务端60秒缓存）`,
+            ].join('\n')
+            usageSpan = React.createElement('span', {
+              title: usageTip,
+              style: {
+                marginLeft: '8px',
+                opacity: '0.9',
+                cursor: 'help',
+                borderBottom: '1px dotted currentColor',
+                fontVariantNumeric: 'tabular-nums',
+                whiteSpace: 'nowrap',
+              },
+            }, `当前模型${diffNow >= 0 ? '余量 +' : '超均 '}${Math.abs(diffNow).toFixed(2)}%`)
+          }
           return React.createElement('div', {
             title: tip,
             style: {
@@ -1493,27 +2480,381 @@ exports.apply = function apply(ctx) {
               fontVariantNumeric: 'tabular-nums',
               cursor: 'default',
             },
-          }, `优化后 ${st.exact === true ? '' : '≈'}${k(st.tokens)}`)
+          }, `优化后 ${st.exact === true ? '' : '≈'}${k(st.tokens)}`, usageSpan)
         }
 
-        /** 设置页那一栏：只改「当前会话」，另有按钮把它提升为新会话默认。 */
-        const ConversationSection = function ConversationSection() {
+        /**
+         * 设置页那一栏：只改「当前会话」，另有按钮把它提升为新会话默认。
+         *
+         * ⚠️ 2026-11-27 复发修复：这个组件以前**不接 props**，只能拿 `/state` 回包里的
+         * `sessionId` 当"当前对话"，于是：首帧 state 是 undefined → 请求不带 session →
+         * 后端按 lastActive 兜底 → 回包就是"最后活动的那个对话" → `load` 的 useCallback
+         * 依赖又写死 `[]` 永不重跑、`sidRef` 每帧把回包 id 喂回去（自我循环）——
+         * 结果切到别的对话打开设置，看到的、改的都是上一个对话，表现即"设置全局通用、
+         * 不随对话独立"。现在身份**只认宿主给的 `props.sessionId`**（槽位标准属性）。
+         */
+        const ConversationSection = function ConversationSection(props) {
           const [state, setState] = React.useState(undefined)
           const [busy, setBusy] = React.useState(false)
           const [note, setNote] = React.useState('')
           const [models, setModels] = React.useState([])
           // enabled 一定要放进来：少一个字段，"关"那一档就永远读不到 false、也永远不会亮
           const [fb, setFb] = React.useState({ enabled: true, provider: '', model: '', effort: '' })
+          // 完成邮件提醒：**全局**设置（不分会话）；收件邮箱必填才启用，QQ 邮箱还可选填授权码直发。
+          // 授权码只写不读：GET 只回 directConfigured，界面永远不持有/显示已保存的授权码。
+          const [mail, setMail] = React.useState({ saved: '', draft: '', codeDraft: '', hasCode: false, route: 'smtp', savedRoute: 'smtp', busy: false, status: '' })
+          // 新子代理系统设置（2026-12-27）：两档（capable 能干活 / grunt 纯苦力），
+          // 每档独立开关、独立模型/挡位。模型清单仍来自宿主活注册表（/worker 路由现算）。
+          const EMPTY_TIER = { enabled: true, llmProvider: '', model: '', effort: '' }
+          const emptyWk = () => ({ guide: true, cap: 1500, promptOpt: false, tiers: { capable: { ...EMPTY_TIER }, grunt: { ...EMPTY_TIER } } })
+          const [wk, setWk] = React.useState(emptyWk())
+          const [wc, setWc] = React.useState({ groups: [], failures: [] })
+          const [wkBusy, setWkBusy] = React.useState(false)
+          const fromServer = (st) => {
+            const src = st !== null && typeof st === 'object' ? st : {}
+            const rawTiers = src.tiers !== null && typeof src.tiers === 'object' ? src.tiers : {}
+            const readTier = (id) => {
+              const t = rawTiers[id] !== null && typeof rawTiers[id] === 'object' ? rawTiers[id] : {}
+              return {
+                enabled: t.enabled !== false,
+                llmProvider: t.llmProvider ?? '',
+                model: t.model ?? '',
+                effort: t.reasoningEffort ?? '',
+              }
+            }
+            return {
+              guide: src.guide !== false,
+              cap: typeof src.reportCap === 'number' ? src.reportCap : 1500,
+              promptOpt: src.promptOpt === true,
+              tiers: { capable: readTier('capable'), grunt: readTier('grunt') },
+            }
+          }
+          const mergeWorkerPatch = (prev, patch) => {
+            const p = patch !== null && typeof patch === 'object' ? patch : {}
+            const next = {
+              ...prev,
+              tiers: { capable: { ...prev.tiers.capable }, grunt: { ...prev.tiers.grunt } },
+            }
+            if ('guide' in p) next.guide = p.guide !== false
+            if ('promptOpt' in p) next.promptOpt = p.promptOpt === true
+            if ('reportCap' in p && Number.isFinite(Number(p.reportCap))) next.cap = Number(p.reportCap)
+            if (p.tiers !== null && typeof p.tiers === 'object') {
+              for (const id of ['capable', 'grunt']) {
+                const part = p.tiers[id]
+                if (part === null || typeof part !== 'object') continue
+                const cur = next.tiers[id]
+                if ('enabled' in part) cur.enabled = part.enabled !== false
+                if ('llmProvider' in part) cur.llmProvider = part.llmProvider ?? ''
+                if ('model' in part) cur.model = part.model ?? ''
+                if ('reasoningEffort' in part) cur.effort = part.reasoningEffort ?? ''
+              }
+            }
+            return next
+          }
+          // 项目定义：模型写的「这个项目是干什么的、大致怎么做的」。
+          // 草稿（pdDraft）和已保存值（pdText）必须分开：只有点「保存」才落盘，
+          // 点取消 / 直接关掉设置页都不写。混成一个 state 就做不到"取消"。
+          const [pdText, setPdText] = React.useState('')
+          const [pdDraft, setPdDraft] = React.useState('')
+          const [pdDirty, setPdDirty] = React.useState(false)
+          const [pdBusy, setPdBusy] = React.useState(false)
+          const [pdMeta, setPdMeta] = React.useState('')
+
+          const loadWorker = React.useCallback(() => {
+            const sid = readActiveSid() || sidRef.current || ''
+            const q = typeof sid === 'string' && sid !== '' ? '?session=' + encodeURIComponent(sid) : ''
+            call('/worker' + q).then((v) => {
+              if (v === undefined || v.ok !== true) return
+              setWk(fromServer(v.settings ?? {}))
+              const cat = v.catalog ?? {}
+              setWc({
+                groups: Array.isArray(cat.groups) ? cat.groups : [],
+                failures: Array.isArray(cat.failures) ? cat.failures : [],
+              })
+            })
+          }, [])
+
+          // 2026-11-27：勾选框"点了弹回去"是因为**先发请求、等成功才回填**——
+          // 路由没注册时请求失败，状态永远是旧值。改成乐观更新：先本地生效，失败再回滚并说原因。
+          // 请求体用宿主字段名（reasoningEffort），界面状态用短名（effort）。
+          // 直接把 patch 铺进 state 会造成"点完没反应"：键名不同，界面读的 wk.effort 压根没变。
+          const saveWorker = (patch) => {
+            if (wkBusy) return
+            const before = wk
+            setWk((prev) => mergeWorkerPatch(prev, patch))
+            setWkBusy(true)
+            setNote('')
+            const sid = readActiveSid() || sidRef.current || ''
+            const q = typeof sid === 'string' && sid !== '' ? '?session=' + encodeURIComponent(sid) : ''
+            call('/worker' + q, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ ...patch, session: sid }),
+            }).then((v) => {
+              setWkBusy(false)
+              if (v !== undefined && v.ok === true) {
+                // 以服务端回写的为准（它会做夹取与清洗），别拿本地猜测当结果。
+                if (v.settings !== undefined) setWk(fromServer(v.settings))
+                setNote('子智能体设置已保存（立即生效，不用重启）')
+                return
+              }
+              setWk(before)
+              setNote(`子智能体设置保存失败：${v?.error ?? '路由没有响应（检查 boot.log 里 worker-routes 那行）'}`)
+            }).catch(() => {
+              setWk(before)
+              setWkBusy(false)
+              setNote('子智能体设置保存失败：请求异常（看 boot.log）')
+            })
+          }
+
+          // 新子代理系统：一档一个独立的模型/开关区块；两档共用同一份活目录。
+          const findModel = (provider, model) => (wc.groups.find((g) => g.id === provider)?.models ?? [])
+            .find((m) => m.id === model)
+          const renderTierPicker = (id, title, desc) => {
+            const t = wk.tiers[id]
+            const cur = findModel(t.llmProvider, t.model)
+            const patchTier = (tierPatch) => saveWorker({ tiers: { [id]: tierPatch } })
+            return [
+              React.createElement('div', { key: 'th-' + id, style: { ...WKGROUP, marginTop: '14px' } }, title),
+              React.createElement('div', { key: 'td-' + id, style: S.desc }, desc),
+              React.createElement('label', { key: 'te-' + id, style: WKROW }, [
+                React.createElement('input', {
+                  key: 'i', type: 'checkbox', checked: t.enabled,
+                  onChange: (ev) => patchTier({ enabled: ev.target.checked }),
+                }),
+                React.createElement('span', { key: 's' }, t.enabled ? '已开启：可按这一档派活' : '已关闭：该档拒绝派活'),
+              ]),
+              React.createElement('div', { key: 'tl-' + id, style: WKLABEL }, '这一档使用的模型'),
+              React.createElement('div', { key: 'tlist-' + id, style: WKLIST }, [
+                React.createElement('label', { key: 'inherit', style: WKITEM }, [
+                  React.createElement('input', {
+                    key: 'i', type: 'radio', name: 'wk-model-' + id,
+                    checked: t.llmProvider === '' && t.model === '',
+                    onChange: () => patchTier({ llmProvider: '', model: '', reasoningEffort: '' }),
+                  }),
+                  React.createElement('span', { key: 'n', style: WKITEMNAME }, '继承父会话模型（不单独指定）'),
+                ]),
+                ...(wc.groups.length === 0
+                  ? [React.createElement('div', { key: 'e', style: WKEMPTY }, wkBusy ? '正在读取模型清单…' : '没有读到模型清单（宿主未提供 llm 服务，或还没有可用 provider）')]
+                  : wc.groups.map((g) => React.createElement('div', { key: 'g-' + g.id }, [
+                    React.createElement('div', { key: 'gh', style: WKGROUP }, g.name),
+                    ...g.models.map((m) => React.createElement('label', {
+                      key: 'm-' + g.id + '-' + m.id,
+                      style: WKITEM,
+                    }, [
+                      React.createElement('input', {
+                        key: 'i', type: 'radio', name: 'wk-model-' + id,
+                        checked: t.llmProvider === g.id && t.model === m.id,
+                        onChange: () => patchTier({ llmProvider: g.id, model: m.id, reasoningEffort: '' }),
+                      }),
+                      React.createElement('span', { key: 'n', style: WKITEMNAME }, m.name),
+                      m.id === m.name ? null : React.createElement('span', { key: 'id', style: WKITEMID }, m.id),
+                    ])),
+                  ]))),
+              ]),
+              React.createElement('div', { key: 'tef-' + id, style: WKLABEL }, '挡位'),
+              React.createElement('select', {
+                key: 'tefs-' + id,
+                style: WKINPUT,
+                value: t.effort,
+                disabled: t.model === '',
+                onChange: (ev) => patchTier({ reasoningEffort: ev.target.value }),
+              }, [
+                React.createElement('option', { key: 'auto', value: '' },
+                  cur?.defaultEffort ? `自动（沿用模型默认：${cur.defaultEffort}）` : '自动（用该模型的默认挡位）'),
+                ...(cur?.efforts ?? [])
+                  .map((ef) => React.createElement('option', { key: 'o-' + ef.id, value: ef.id }, ef.name === '' ? ef.id : ef.name + '（' + ef.id + '）')),
+              ]),
+              React.createElement('div', { key: 'tfx-' + id, style: S.foot },
+                `当前：${t.model === '' ? '继承父会话模型' : t.llmProvider + ' / ' + t.model}${t.effort === '' ? '' : ' · ' + t.effort}`),
+            ]
+          }
+
+          // ── 项目定义：读 / 存 / 取消 ─────────────────────────────────
+          // 这三段要**放在身份定义之后**（下面 `readActiveSid` / `sidRef` 才存在），
+          // 否则会引用还没初始化的 const（TDZ 报错会被宿主吞成白屏）。
+          // 具体实现见下方 `loadPd` / `savePd` / `cancelPd`。
+
 
           // state 初值是 undefined —— 直接 `state.sessionId` 会在首帧抛 TypeError，
           // 整个设置面板就白屏了（2026-11-22 用户截图报"对话设置打开啥也没有"）。
-          // 用 ref 存当前会话 id：既能安全读，又不用把 load 的依赖改成 state（否则会自激重载）。
-          const sidRef = React.useRef(undefined)
-          sidRef.current = state?.sessionId
+          //
+          // ===== 当前对话身份：**第一优先用宿主给的 `useSessions`** =====
+          //
+          // 为什么必须这样（2026-11-28 用户第三次报"串"）：本面板挂 `settings.section`，
+          // 该槽位声明是 `scope: 'root'`，宿主渲染只传 `{ close }` —— **永远没有 sessionId**。
+          // 于是此前只能靠"轮记面板探到的 id"（上一次活动过的对话）兜底，导致：
+          //   在新建对话页打开设置 → 身份其实是上一个对话 → 改什么都写进上一个对话；
+          //   新对话又通过 `inheritFromLastSession` 继承它 ⇒ 看起来"一改就全局生效"。
+          //
+          // 正解：`GlobalStandardProps` 里有 `useSessions`（注释原文 "Session list and
+          // current selection"），**root scope 也拿得到**；宿主自己判定"当前会话"的口径是
+          // `session.retainedBy.mainView > 0`，用它才能和侧边栏高亮保持一致。
+          //
+          // 注意：hook 必须**无条件调用**（React 规则）—— 拿不到 `useSessions` 时喂一个
+          // 返回 undefined 的桩，而不是把它塞进 if 里。
+          const sessionsHook = typeof props?.useSessions === 'function' ? props.useSessions : NO_SESSIONS_HOOK
+          const currentSid = sessionsHook((state) => {
+            const byId = state?.byId
+            if (byId === null || typeof byId !== 'object') return undefined
+            // ⚠️ 不能"遍历到第一个 mainView>0 就返回"：多个窗口/多个 mainView 时，
+            // 结果会随 byId 的键序漂移 → 同一个对话里刷新两次可能拿到不同身份，
+            // 这正是"串对话"的另一种形态（2026-12-06 回归 settings-session-identity 抓到的）。
+            // 改成**确定性地挑一个**：优先最近活跃，其次按 id 稳定排序。
+            let best
+            for (const session of Object.values(byId)) {
+              if (!(((session?.retainedBy?.mainView) ?? 0) > 0)) continue
+              if (typeof session?.id !== 'string' || session.id === '') continue
+              if (best === undefined || betterSession(session, best)) best = session
+            }
+            return best === undefined ? undefined : best.id
+          })
+          const hostSidFromSessions = typeof currentSid === 'string' && currentSid !== '' ? currentSid : ''
+
+          // 四级回退（**都不信 `/state` 的回包**，那可能是别的对话）：
+          //   ① `useSessions` 现算的当前会话（权威，切对话会自动重渲染）
+          //   ② 宿主直接给的 `props.sessionId`（本槽位通常没有，但别的槽位有）
+          //   ③ 轮记面板探到的 `ROUND_NOTE_SESSION_ID`
+          //   ④ 持久化的 `hc-round-note-sid`（刷新后 ③ 还没被赋值，但它还在）
+          //   都没有 → 空串。此时**不允许保存**（见 noSession）：宁可让用户先发一条消息，
+          //   也不要把档位静默写进"后端以为的活跃会话"。
+          const readActiveSid = React.useCallback(() => {
+            if (hostSidFromSessions !== '') return hostSidFromSessions
+            if (typeof props?.sessionId === 'string' && props.sessionId !== '') return props.sessionId
+            if (typeof ROUND_NOTE_SESSION_ID === 'string' && ROUND_NOTE_SESSION_ID !== '') {
+              return ROUND_NOTE_SESSION_ID
+            }
+            try {
+              const v = window.localStorage.getItem('hc-round-note-sid')
+              if (typeof v === 'string' && v !== '') return v
+            } catch { /* 忽略 */ }
+            return ''
+          }, [hostSidFromSessions, props?.sessionId])
+
+          // 面板打开期间用户可能切对话：dock 面板每次换代都会广播 `hc-active-session`，
+          // 这里跟着更新，别让设置页停在上一个对话上（那正是"设置看着是全局的"的由来）。
+          const [activeSid, setActiveSid] = React.useState(readActiveSid)
+          React.useEffect(() => {
+            const sync = () => {
+              const now = readActiveSid()
+              setActiveSid((prev) => (prev === now ? prev : now))
+            }
+            sync()
+            try { window.addEventListener('hc-active-session', sync) } catch { /* 忽略 */ }
+            return () => {
+              try { window.removeEventListener('hc-active-session', sync) } catch { /* 忽略 */ }
+            }
+          }, [readActiveSid])
+
+          const sidRef = React.useRef(activeSid)
+          sidRef.current = activeSid
+
+          // ── 项目定义：读 / 存 / 取消（2026-12-06 修"串对话"）────────────────
+          // ⚠️ 病根：这两条请求原来**都不带会话** —— `call('/projectdef')` 与 body 只有 `{ text }`。
+          // 后端在缺 session 时退回 `store.lastActive`（"最后活跃的那个对话"），
+          // 而用户眼前这个未必是它（切走再切回、另开一个对话都会让它错），
+          // 于是**读的是别人的定义、存的也写进别人那儿**。
+          // 对照：同文件的 `load()` 调 `/state` 一直是带 `?session=` 的 —— 两条路由分叉才是病根。
+          // 现在统一口径：身份一律 `readActiveSid()` 现取，拿不到就不发请求。
+          const pdQuery = () => {
+            const sid = readActiveSid() || sidRef.current
+            return typeof sid === 'string' && sid !== '' ? `?session=${encodeURIComponent(sid)}` : ''
+          }
+
+          // 保存成功后**必须**把草稿同步回 pdText，否则下次点「取消」会把刚存的内容撤掉。
+          const loadPd = React.useCallback(() => {
+            // 身份拿不到（还没探到当前对话）时**不发请求**：
+            // 空 query 会被后端当成"我不知道"，转而用 lastActive —— 那正是串对话的入口。
+            const q = pdQuery()
+            if (q === '') {
+              setPdText('')
+              setPdDraft('')
+              setPdDirty(false)
+              setPdMeta('还没识别到当前对话：发一条消息后这里才会显示这个对话的定义')
+              return
+            }
+            call('/projectdef' + q).then((v) => {
+              if (v === undefined || v.ok !== true) return
+              const text = typeof v.text === 'string' ? v.text : ''
+              setPdText(text)
+              setPdDraft(text)
+              setPdDirty(false)
+              const at = typeof v.at === 'string' ? v.at : ''
+              if (at !== '') setPdMeta('最后更新 ' + at.slice(0, 16).replace('T', ' '))
+              else setPdMeta(text === '' ? '模型还没写过这个对话的定义' : '')
+            })
+          }, [readActiveSid])
+
+          const savePd = React.useCallback(() => {
+            if (pdBusy) return
+            // 身份现取：**不许**用渲染时那一份（面板开着期间用户可能已经切了对话）。
+            const q = pdQuery()
+            if (q === '') {
+              setPdMeta('还没识别到当前对话，先发一条消息再保存')
+              return
+            }
+            setPdBusy(true)
+            call('/projectdef' + q, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              // body 里也点名（双保险：URL 优先，但少了这一段就退回 lastActive）。
+              body: JSON.stringify({ text: pdDraft, session: (readActiveSid() || sidRef.current || '') }),
+            }).then((v) => {
+              setPdBusy(false)
+              if (v === undefined || v.ok !== true) {
+                setPdMeta('保存失败：' + String(v?.error ?? '路由没有响应（看 boot.log 里 project-def 那行）'))
+                return
+              }
+              const text = typeof v.text === 'string' ? v.text : pdDraft
+              setPdText(text)
+              setPdDraft(text)
+              setPdDirty(false)
+              setPdMeta(text === '' ? '已清空（模型下轮会重新写）' : '已保存')
+            }).catch(() => {
+              setPdBusy(false)
+              setPdMeta('保存失败：请求异常（看 boot.log）')
+            })
+          }, [pdDraft, pdBusy, readActiveSid])
+
+          const cancelPd = React.useCallback(() => {
+            setPdDraft(pdText)
+            setPdDirty(false)
+            setPdMeta('')
+          }, [pdText])
+
+          const saveMail = () => {
+            if (mail.busy) return
+            setMail((m) => ({ ...m, busy: true, status: '保存中…' }))
+            call('/notify', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ email: mail.draft, smtpCode: mail.codeDraft, route: mail.route }),
+            }).then((v) => {
+              if (v !== undefined && v.ok === true) {
+                const saved = typeof v.email === 'string' ? v.email : ''
+                const direct = v.directConfigured === true
+                const route = v.route === 'formsubmit' ? 'formsubmit' : 'smtp'
+                const note = saved === ''
+                  ? '已关闭邮件提醒'
+                  : route === 'formsubmit'
+                    ? '已保存：FormSubmit 手动兜底转发 → ' + saved + '（可能延迟；每次只提交一次、不自动重发）'
+                    : direct
+                      ? '已保存：QQ邮箱授权码直发已启用 → ' + saved
+                      : '已保存：已选 QQ 邮箱 SMTP 直发，但还缺授权码，当前不会发送（不会回退转发）'
+                setMail({ saved, draft: saved, codeDraft: '', hasCode: direct, route, savedRoute: route, busy: false, status: note })
+                return
+              }
+              setMail((m) => ({ ...m, busy: false, hasCode: typeof v?.email === 'string' && v.email !== '' ? m.hasCode : false, status: '保存失败：' + String(v?.error ?? '路由没有响应（看 boot.log 里 notify-email 那行）') }))
+            }).catch(() => {
+              setMail((m) => ({ ...m, busy: false, status: '保存失败：请求异常（看 boot.log）' }))
+            })
+          }
 
           const load = React.useCallback(() => {
-            // 带上会话：不带就由后端猜 lastActive，而它可能是压缩临时会话
-            const sid = sidRef.current
+            // 带上会话：不带就由后端猜 lastActive，而它可能是别的对话/压缩临时会话。
+            // **每次现读**（不只用渲染时那一份）：事件没到、面板没重挂时也能自愈。
+            const sid = readActiveSid() || sidRef.current
+            sidRef.current = sid
             const q = typeof sid === 'string' && sid !== ''
               ? `?session=${encodeURIComponent(sid)}`
               : ''
@@ -1530,14 +2871,29 @@ exports.apply = function apply(ctx) {
                 })
               }
             })
-          }, [])
+            call('/notify').then((v) => {
+              if (v === undefined || v.ok !== true) return
+              const saved = typeof v.email === 'string' ? v.email : ''
+              const route = v.route === 'formsubmit' ? 'formsubmit' : 'smtp'
+              setMail((m) => ({ ...m, saved, draft: saved, hasCode: v.directConfigured === true, route, savedRoute: route }))
+            })
+          }, [activeSid, readActiveSid])
 
           React.useEffect(() => {
+            loadWorker()
+            loadPd()
             load()
             call('/models').then((v) => {
               if (v !== undefined && Array.isArray(v.models)) setModels(v.models)
             })
           }, [load])
+
+          // 切了对话就得**重读项目定义**（2026-12-06）：原来 `loadPd()` 只在挂载时跑一次，
+          // 面板开着切对话还停在上一个对话的内容上 —— 这正是用户说的"显示的经常不一样"。
+          // 依赖 `activeSid`：它跟着 `hc-active-session` 事件更新，切对话即触发。
+          React.useEffect(() => {
+            loadPd()
+          }, [activeSid, loadPd])
 
           const saveFallback = (patch) => {
             if (busy) return
@@ -1571,7 +2927,10 @@ exports.apply = function apply(ctx) {
               headers: { 'content-type': 'application/json' },
               // **必须带上当前会话**：不带就由后端猜 lastActive，
               // 猜错了会写进别的会话（实测写进了压缩临时会话，改了等于没改）。
-              body: JSON.stringify({ ...patch, session: state?.sessionId }),
+              // 2026-11-27：这里以前是 `state?.sessionId`（回包里的），
+              // 那可能就是上一个对话 —— 统一换成 sidRef（＝宿主给的当前对话）。
+              // 现读一次再发：万一事件没到、面板没重挂，也不会把档位写进上一个对话。
+              body: JSON.stringify({ ...patch, session: readActiveSid() || sidRef.current || '' }),
             }).then((v) => {
               if (v?.ok === true) {
                 setNote('已保存')
@@ -1592,7 +2951,7 @@ exports.apply = function apply(ctx) {
             call('/promote', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ session: state?.sessionId }),
+              body: JSON.stringify({ session: readActiveSid() || sidRef.current || '' }),
             }).then((v) => {
               // 后端对"没带会话 / 坏 JSON"会回 400 并写清原因，这里原样露出来，
               // 别把"还没读到设置"这种可恢复状态糊成一句"没设置成功"。
@@ -1612,6 +2971,16 @@ exports.apply = function apply(ctx) {
           const SEL = 'rgba(128, 128, 128, 0.18)'
           const SEL_LINE = 'rgba(128, 128, 128, 0.5)'
 
+          const WKROW = { display: 'flex', alignItems: 'center', gap: '9px', padding: '9px 0', fontSize: '14px', lineHeight: '1.5', cursor: 'pointer' }
+          const WKLABEL = { marginTop: '14px', marginBottom: '6px', fontSize: '12.5px', opacity: 0.55, letterSpacing: '0.04em' }
+          const WKGROUP = { padding: '8px 10px 4px', fontSize: '12.5px', opacity: 0.6 }
+          const WKITEM = { display: 'flex', alignItems: 'baseline', gap: '8px', padding: '5px 10px', cursor: 'pointer', borderRadius: '7px' }
+          const WKITEMNAME = { fontSize: '14px' }
+          const WKITEMID = { fontSize: '12px', opacity: 0.5 }
+          const WKLIST = { maxHeight: '240px', overflowY: 'auto', border: `1px solid ${LINE}`, borderRadius: '10px', padding: '4px 0', background: 'rgba(0,0,0,0.12)' }
+          const WKEMPTY = { padding: '14px 12px', fontSize: '13px', opacity: 0.6 }
+          const WKWARN = { marginTop: '8px', fontSize: '12.5px', opacity: 0.7, color: '#e0a' }
+          const WKINPUT = { padding: '8px 10px', borderRadius: '8px', border: `1px solid ${LINE}`, background: 'transparent', color: TEXT, fontFamily: 'inherit', fontSize: '14px', width: '100%' }
           const S = {
             title: { fontSize: '22px', fontWeight: '600', letterSpacing: '0.01em', color: TEXT },
             sub: { fontSize: '14px', color: TEXT, opacity: '0.62', margin: '6px 0 22px', lineHeight: '1.65' },
@@ -1726,19 +3095,101 @@ exports.apply = function apply(ctx) {
 
           // state 初值是 undefined（还没拉到 /state）—— 这里全部用可选链，
           // 少一处就是整页白屏，而 React 的异常会被宿主吞掉、界面上什么都看不到。
-          const sidNow = state?.sessionId
+          //
+          // ⚠️ 身份判定只认 `activeSid`（宿主/轮记面板给的），**不认回包**（2026-11-27）：
+          // 早先这里是 `state?.sessionId`，那是后端按 `lastActive` 兜底猜的 id ——
+          // 面板会把"某个对话"显示得像"当前对话"，而且按钮是可点的，一改就写进那个兜底会话。
+          // 现在身份为空就禁用按钮并说明原因，宁可多一步也不写错对象。
+          const sidNow = activeSid
           const noSession = typeof sidNow !== 'string' || sidNow === ''
-          const shortId = noSession ? '（还没有活跃会话）' : `${sidNow.slice(0, 18)}…`
+          const shortId = noSession ? '（没识别到当前对话）' : `${sidNow.slice(0, 18)}…`
           const modeLabel = { standard: '标准', minimal: '极简', off: '关闭' }
           const enforceLabel = { full: '强制', basic: '部分强制', off: '关闭' }
           const levelLabel = { off: '关', notice: '提示', block: '拦' }
           const flags = state?.flags ?? {}
           const rawItems = state?.items
           const items = Array.isArray(rawItems) ? rawItems : []
+          const mailDirty = mail.draft.trim() !== mail.saved || mail.codeDraft.trim() !== '' || mail.route !== mail.savedRoute
 
           return React.createElement('div', null, [
             React.createElement('div', { key: 't', style: S.title }, '对话设置'),
             React.createElement('div', { key: 's', style: S.sub }, '只作用于当前这个对话。设好之后可以一键抄成新对话的默认值。'),
+
+            // ⓪ 完成邮件提醒（全局，不分会话）
+            React.createElement('div', { key: 'mail', style: S.card }, [
+              React.createElement('div', { key: 'h', style: S.cardTitle }, '完成邮件提醒（全局）'),
+              React.createElement('div', { key: 'd', style: { ...S.desc, marginBottom: '10px' } },
+                '主对话自然结束（会响起结束提示音的那一次；登记了重启的收尾不通知）时，给这个邮箱发一封'
+                + '「名为…的对话已经完成」。这是所有对话共用的全局设置；留空＝关闭。'
+                + '主路是 QQ 邮箱 SMTP 授权码直发：用自己的邮箱经腾讯邮件服务器发出，普通邮件不另收费；需在下方填授权码（不是登录密码）。'
+                + '没填授权码时不会发送，也不会偷偷走转发。FormSubmit 只保留为手动选择的兜底：它可能延迟一到几分钟，'
+                + '且每次只提交一次、超时也不重发，不要把它当稳定的即时通道。'),
+              React.createElement('div', { key: 'rt', style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' } }, [
+                React.createElement('span', { key: 'l', style: { fontSize: '13px', color: TEXT } }, '投递方式：'),
+                React.createElement('button', {
+                  key: 'smtp', type: 'button', disabled: mail.busy,
+                  onClick: () => setMail((m) => ({ ...m, route: 'smtp', status: '' })),
+                  style: { padding: '6px 12px', borderRadius: '8px', border: `1px solid ${mail.route === 'smtp' ? SEL_LINE : LINE}`, background: mail.route === 'smtp' ? SEL : FILL, color: TEXT, cursor: 'pointer', fontSize: '13px', fontFamily: 'inherit' },
+                }, mail.route === 'smtp' ? '✓ QQ邮箱SMTP直发（推荐）' : 'QQ邮箱SMTP直发（推荐）'),
+                React.createElement('button', {
+                  key: 'relay', type: 'button', disabled: mail.busy,
+                  onClick: () => setMail((m) => ({ ...m, route: 'formsubmit', status: '' })),
+                  style: { padding: '6px 12px', borderRadius: '8px', border: `1px solid ${mail.route === 'formsubmit' ? SEL_LINE : LINE}`, background: mail.route === 'formsubmit' ? SEL : FILL, color: TEXT, cursor: 'pointer', fontSize: '13px', fontFamily: 'inherit' },
+                }, mail.route === 'formsubmit' ? '✓ FormSubmit转发（手动兜底）' : 'FormSubmit转发（手动兜底）'),
+              ]),
+              React.createElement('div', { key: 'r', style: { display: 'flex', alignItems: 'center', gap: '8px' } }, [
+                React.createElement('input', {
+                  key: 'i',
+                  type: 'email',
+                  value: mail.draft,
+                  placeholder: 'name@example.com（留空＝关闭）',
+                  disabled: mail.busy,
+                  spellCheck: false,
+                  onChange: (ev) => setMail((m) => ({ ...m, draft: ev.target.value, status: '' })),
+                  onKeyDown: (ev) => { if (ev.key === 'Enter') saveMail() },
+                  style: { ...WKINPUT, flex: '1', minWidth: '0' },
+                }),
+                React.createElement('button', {
+                  key: 'b',
+                  type: 'button',
+                  disabled: mail.busy || !mailDirty,
+                  onClick: saveMail,
+                  style: {
+                    padding: '7px 16px',
+                    borderRadius: '8px',
+                    border: `1px solid ${mail.busy || !mailDirty ? LINE : SEL_LINE}`,
+                    background: mail.busy || !mailDirty ? FILL : SEL,
+                    color: mail.busy || !mailDirty ? DIM : TEXT,
+                    cursor: mail.busy || !mailDirty ? 'default' : 'pointer',
+                    fontSize: '13px',
+                    fontFamily: 'inherit',
+                  },
+                }, mail.busy ? '保存中…' : '保存'),
+              ]),
+              React.createElement('div', { key: 'r2', style: { display: 'flex', alignItems: 'center', gap: '8px', marginTop: '8px' } }, [
+                React.createElement('input', {
+                  key: 'c',
+                  type: 'password',
+                  value: mail.codeDraft,
+                  placeholder: mail.hasCode ? 'QQ邮箱授权码已保存（留空保持不变）' : '必填：QQ邮箱 SMTP 授权码（直发用，不是登录密码；没填不会发信）',
+                  disabled: mail.busy,
+                  spellCheck: false,
+                  autoComplete: 'new-password',
+                  onChange: (ev) => setMail((m) => ({ ...m, codeDraft: ev.target.value, status: '' })),
+                  onKeyDown: (ev) => { if (ev.key === 'Enter') saveMail() },
+                  style: { ...WKINPUT, flex: '1', minWidth: '0' },
+                }),
+              ]),
+              React.createElement('div', { key: 'st', style: { fontSize: '12.5px', color: DIM, marginTop: '8px' } },
+                mail.status !== '' ? mail.status
+                  : (mail.saved === ''
+                    ? '当前：未设置（不会发邮件）'
+                    : '当前：' + mail.saved + '（全局） · ' + (mail.savedRoute === 'formsubmit'
+                      ? '手动兜底：FormSubmit 转发（可能慢，单次提交不重发）'
+                      : mail.hasCode
+                        ? 'QQ邮箱SMTP直发已启用'
+                        : '已选 SMTP 直发但缺授权码，当前不会发送（不会偷偷回退转发）'))) ,
+            ]),
 
             // ① 逐条（按组分块，别堆成一长串）
             React.createElement('div', { key: 'c2', style: S.card }, [
@@ -1808,6 +3259,108 @@ exports.apply = function apply(ctx) {
                 onClick: promote,
               }, '把当前设置设为新对话默认')),
 
+            // —— 新子代理系统：两档（能干活 / 纯苦力）各自独立开关与模型 ——
+            React.createElement('div', { key: 'wk', style: { marginTop: '22px', paddingTop: '18px', borderTop: `1px solid ${LINE}` } }, [
+              React.createElement('div', { key: 't', style: { fontSize: '16px', fontWeight: '600', color: TEXT } }, '子代理（新系统）'),
+              React.createElement('div', { key: 'd', style: S.desc }, '两档独立开关、独立选模型：能干活＝可交有点难度的任务；纯苦力＝说什么做什么，只接简单、固定的任务。原 DSH 自带子代理工具已停用。'),
+              React.createElement('label', { key: 'gd', style: WKROW }, [
+                React.createElement('input', { key: 'i', type: 'checkbox', checked: wk.guide, onChange: (ev) => saveWorker({ guide: ev.target.checked }) }),
+                React.createElement('span', { key: 's' }, '在系统提示里写清两档派活口径（只提醒已开启的档位）'),
+              ]),
+              React.createElement('label', { key: 'po', style: WKROW }, [
+                React.createElement('input', { key: 'i', type: 'checkbox', checked: wk.promptOpt, onChange: (ev) => saveWorker({ promptOpt: ev.target.checked }) }),
+                React.createElement('span', { key: 's' }, '压缩摘要时多要一节「用户原话」（关掉＝用 DSH 原生摘要指令）'),
+              ]),
+              ...renderTierPicker('capable', '能干活（capable）',
+                '可以把有点难度的任务交给它：目标清楚，但需要它自己读资料、分析、做有限判断并推进。'),
+              ...renderTierPicker('grunt', '纯苦力（grunt）',
+                '说什么做什么：只能交简单、固定的任务；步骤和参数必须写全，需要判断取舍的别派。'),
+              wc.failures.length === 0 ? null : React.createElement('div', { key: 'fa', style: WKWARN },
+                '读取失败：' + wc.failures.map((f) => (f.name ?? f.id ?? '?') + '（' + (f.message ?? '未知') + '）').join('；')),
+              React.createElement('div', { key: 'cp', style: { ...WKROW, gap: '10px' } }, [
+                React.createElement('span', { key: 's' }, '汇报字数上限'),
+                React.createElement('input', {
+                  key: 'i',
+                  type: 'number',
+                  min: 200,
+                  max: 8000,
+                  step: 100,
+                  defaultValue: wk.cap,
+                  style: { ...WKINPUT, width: '110px' },
+                  onBlur: (ev) => {
+                    const n = Number(ev.target.value)
+                    if (Number.isFinite(n) && n !== wk.cap) saveWorker({ reportCap: n })
+                  },
+                }),
+              ]),
+              React.createElement('div', { key: 'fx', style: S.foot },
+                `共 ${wc.groups.reduce((n, g) => n + (g.models?.length ?? 0), 0)} 个可选模型`
+                + ` · 能干活：${wk.tiers.capable.enabled ? (wk.tiers.capable.model === '' ? '继承父会话' : wk.tiers.capable.llmProvider + '/' + wk.tiers.capable.model) : '关闭'}`
+                + ` · 纯苦力：${wk.tiers.grunt.enabled ? (wk.tiers.grunt.model === '' ? '继承父会话' : wk.tiers.grunt.llmProvider + '/' + wk.tiers.grunt.model) : '关闭'}`
+                + (wkBusy ? ' · 保存中…' : '')),
+            ]),
+            React.createElement('div', { key: 'pd', style: S.card }, [
+              React.createElement('div', { key: 'h', style: S.cardTitle }, '本对话定义'),
+              React.createElement('div', { key: 'd', style: { ...S.desc, marginBottom: '10px' } },
+                '模型对这个项目的总结：是干什么的、大致怎么做的、有哪些功能。每轮都会随提示带上，'
+                + '用来防止它把项目记串。可以直接改，改完必须点「保存」；点取消或直接关掉都不会写入。'),
+              React.createElement('textarea', {
+                key: 'ta',
+                value: pdDraft,
+                rows: 9,
+                spellCheck: false,
+                placeholder: '（还没写）模型会在前几轮自己写；也可以直接在这里手写。',
+                onChange: (ev) => { setPdDraft(ev.target.value); setPdDirty(true) },
+                style: {
+                  width: '100%',
+                  boxSizing: 'border-box',
+                  display: 'block',
+                  fontFamily: 'inherit',
+                  fontSize: '13px',
+                  lineHeight: '1.65',
+                  color: TEXT,
+                  background: 'transparent',
+                  border: `1px solid ${LINE}`,
+                  borderRadius: '8px',
+                  padding: '10px 12px',
+                  resize: 'vertical',
+                },
+              }),
+              React.createElement('div', { key: 'b', style: { display: 'flex', alignItems: 'center', gap: '10px', marginTop: '10px' } }, [
+                React.createElement('button', {
+                  key: 'save',
+                  type: 'button',
+                  disabled: pdBusy || !pdDirty,
+                  onClick: savePd,
+                  style: {
+                    padding: '6px 16px',
+                    borderRadius: '7px',
+                    border: `1px solid ${pdDirty ? SEL_LINE : LINE}`,
+                    background: pdDirty ? SEL : FILL,
+                    color: pdDirty ? TEXT : DIM,
+                    cursor: pdBusy || !pdDirty ? 'default' : 'pointer',
+                    fontSize: '13px',
+                  },
+                }, pdBusy ? '保存中…' : '保存'),
+                React.createElement('button', {
+                  key: 'cancel',
+                  type: 'button',
+                  disabled: pdBusy || !pdDirty,
+                  onClick: cancelPd,
+                  style: {
+                    padding: '6px 14px',
+                    borderRadius: '7px',
+                    border: `1px solid ${LINE}`,
+                    background: 'transparent',
+                    color: pdDirty ? TEXT : DIM,
+                    cursor: pdBusy || !pdDirty ? 'default' : 'pointer',
+                    fontSize: '13px',
+                  },
+                }, '取消'),
+                React.createElement('span', { key: 'st', style: { fontSize: '12.5px', color: DIM, marginLeft: 'auto' } },
+                  pdDirty ? '有未保存的修改' : pdMeta),
+              ]),
+            ]),
             React.createElement('div', { key: 'f', style: S.foot }, [
               React.createElement('div', { key: 'a' }, `当前对话：${shortId}${state?.overridden ? ' · 有自己的设置' : ' · 跟随默认'}`),
               React.createElement('div', { key: 'c2' }, `预备模型：${fb.model === '' ? '未设置' : (fb.provider === '' ? '' : fb.provider + ' / ') + fb.model}${fb.effort === '' ? '' : ' · ' + fb.effort}`),
@@ -1828,6 +3381,136 @@ exports.apply = function apply(ctx) {
           React.createElement('circle', { cx: '9', cy: '8', r: '2.2', fill: 'currentColor', stroke: 'none' }),
           React.createElement('line', { x1: '4', y1: '16', x2: '20', y2: '16' }),
           React.createElement('circle', { cx: '15', cy: '16', r: '2.2', fill: 'currentColor', stroke: 'none' }))
+        }
+
+        /**
+         * 「开启新内容」分界按钮（2026-12-28 用户定）。
+         *
+         * 点一下 ＝ 把「此刻之前」标成旧内容：下一请求起，锚之前（hostTurn ≤ 锚）的轮
+         * 在代理层按最老档整轮折叠（只留轮记），锚之后照旧。再点一下＝撤销。
+         * 状态在服务端 phase-anchor.json（按会话）；本组件只负责显示 / 翻转（同 QuickRefChip 的旧办法）。
+         */
+        const PhaseAnchorBadge = function PhaseAnchorBadge(props) {
+          const sessionId = typeof props?.sessionId === 'string' ? props.sessionId : ''
+          // 2026-12-29：当前会话也认宿主的 useSessions（和 ContextBadge 同口径）。
+          // dock 槽位常常不给 props.sessionId，只靠 ROUND_NOTE_SESSION_ID 可能还是空 ⇒
+          // 以前会拿服务端 lastActive 猜（可能猜错会话），现在优先宿主现算的当前会话。
+          const sessionsHook = typeof props?.useSessions === 'function' ? props.useSessions : NO_SESSIONS_HOOK
+          const curSid = sessionsHook((state) => {
+            const byId = state?.byId
+            if (byId === null || typeof byId !== 'object') return undefined
+            let best
+            for (const s of Object.values(byId)) {
+              if (!(((s?.retainedBy?.mainView) ?? 0) > 0)) continue
+              if (typeof s?.id !== 'string' || s.id === '') continue
+              if (best === undefined || betterSession(s, best)) best = s
+            }
+            return best === undefined ? undefined : best.id
+          })
+          const hostSid = typeof curSid === 'string' ? curSid : ''
+          const [anchor, setAnchor] = React.useState(undefined)
+          const [busy, setBusy] = React.useState(false)
+          // 2026-12-29：点击反馈（用户：点了「毫无反馈，不知道有没有生效」）——
+          // 成功/失败都直接在按钮旁显示一行字（以前失败只 console.warn，界面一动不动）。
+          const [msg, setMsg] = React.useState('')
+          const [msgErr, setMsgErr] = React.useState(false)
+          const alive = React.useRef(true)
+          const msgTimer = React.useRef(undefined)
+
+          const sidNow = () => (hostSid !== ''
+            ? hostSid
+            : (sessionId !== ''
+              ? sessionId
+              : (typeof ROUND_NOTE_SESSION_ID === 'string' ? ROUND_NOTE_SESSION_ID : '')))
+
+          const say = (text, isErr) => {
+            setMsg(text)
+            setMsgErr(isErr === true)
+            try { if (msgTimer.current !== undefined) clearTimeout(msgTimer.current) } catch { /* 忽略 */ }
+            try {
+              msgTimer.current = setTimeout(() => { if (alive.current) setMsg('') }, isErr === true ? 8000 : 6000)
+            } catch { /* 忽略 */ }
+          }
+
+          const load = React.useCallback(() => {
+            if (!hasFetch) return
+            const sid = sidNow()
+            const q = sid === '' ? '' : '?session=' + encodeURIComponent(sid)
+            fetch(`${SETTINGS_ROUTE}/phase-anchor${q}`, { cache: 'no-store' })
+              .then((r) => r.json())
+              .then((v) => { if (v?.ok === true) setAnchor(v.anchor ?? null) })
+              .catch(() => {})
+          }, [hostSid, sessionId])
+
+          React.useEffect(() => {
+            alive.current = true
+            load()
+            return () => { alive.current = false }
+          }, [load])
+
+          const flip = () => {
+            if (busy || !hasFetch) return
+            setBusy(true)
+            const sid = sidNow()
+            const action = anchor !== null && anchor !== undefined ? 'clear' : 'set'
+            fetch(`${SETTINGS_ROUTE}/phase-anchor`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ session: sid, action }),
+            }).then(async (r) => {
+              let v
+              try { v = await r.json() } catch { v = undefined }
+              return { v, status: r.status }
+            }).then(({ v, status }) => {
+              if (!alive.current) return
+              if (v?.ok === true) {
+                setAnchor(v.anchor ?? null)
+                if (action === 'set') say(`已开启：锚在宿主轮 ${v.anchor?.hostTurn ?? '?'}，下一请求起生效`, false)
+                else say('已撤销：恢复按轮龄折叠', false)
+              } else {
+                say(`未生效：${v?.error ?? ('HTTP ' + status)}`, true)
+              }
+            }).catch(() => { if (alive.current) say('未生效：网络错误', true) })
+              .then(() => { if (alive.current) setBusy(false) })
+          }
+
+          const on = anchor !== null && anchor !== undefined
+          const title = on
+            ? `已开启新内容（锚在宿主轮 ${anchor?.hostTurn ?? '?'}）：锚之前的轮按旧内容整轮折叠。点一下撤销。`
+            : '开启新内容：把此前的轮标成旧内容（下一请求起按最老档整轮折叠，只留轮记）。点一下立即生效。'
+          return React.createElement('div', {
+            style: {
+              position: 'relative', padding: '0 4px',
+              flex: '0 0 auto', flexShrink: 0, minWidth: '52px',
+              whiteSpace: 'nowrap', wordBreak: 'keep-all',
+              display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+            },
+          }, React.createElement('button', {
+            type: 'button',
+            onClick: flip,
+            title,
+            disabled: busy,
+            'data-state': on ? 'on' : 'off',
+            style: {
+              fontSize: '12px', lineHeight: '20px', color: 'inherit',
+              opacity: on ? '1' : '0.72',
+              background: on ? 'rgba(240,180,80,0.22)' : 'rgba(128,128,128,0.10)',
+              border: on ? '1px solid rgba(240,180,80,0.7)' : '1px solid rgba(128,128,128,0.35)',
+              borderRadius: '10px', padding: '0 8px',
+              cursor: busy ? 'progress' : 'pointer', fontFamily: 'inherit',
+              whiteSpace: 'nowrap', wordBreak: 'keep-all',
+              display: 'inline-block', flexShrink: 0,
+            },
+          }, busy ? '处理中…' : (on ? '新内容已切段' : '开启新内容')),
+          msg === '' ? null : React.createElement('span', {
+            role: 'status',
+            'aria-live': 'polite',
+            style: {
+              fontSize: '11px', lineHeight: '18px', marginLeft: '4px',
+              color: msgErr ? '#ff6b6b' : 'rgb(240,180,80)',
+              whiteSpace: 'nowrap',
+            },
+          }, msg))
         }
 
         // ⚠️ `register` 必须包在 `inject(槽位名, …)` 里 —— 跟上面那个 chip 同一个形状。
@@ -1864,6 +3547,14 @@ exports.apply = function apply(ctx) {
             id: 'hard-constraints-round-notes',
             order: 55,
           }, RoundNotesBadge))
+        }
+
+        const contributePhase = function () {
+          return slots.inject('conversation.composer.dock', () => slots.register({
+            name: 'conversation.composer.dock',
+            id: 'hard-constraints-phase-anchor',
+            order: 57,
+          }, PhaseAnchorBadge))
         }
 
         /**
@@ -1960,18 +3651,10 @@ exports.apply = function apply(ctx) {
               .then((r) => r.json())
               .then((v) => {
                 if (alive !== true || v?.ok !== true || !Array.isArray(v.notes)) return
-                // 匹配优先级（2026-11-24 定案；用户提醒"两个都认容易出 bug"—— 确实会）：
-                // `turn` 与 `hostTurn` 实测恒差 2，所以 A 条的 `turn` 会等于 B 条的 `hostTurn`。
-                // 若把它们并列成 `A || B` 交给一次 find，命中哪条就取决于数组顺序 ——
-                // 眼下没错只是"顺序恰好对"，换个排序就会给这一轮挂上别轮的轮记。
-                // 所以逐级短路：最精确的 messageId → DOM 真正在用的宿主轮号 →
-                // 最后才给「没记 hostTurn 的老条目」留 turn 兜底（有 hostTurn 的绝不走这一级）。
-                const byMessageId = messageId === '' ? undefined : v.notes.find((n) => n.finalId === messageId)
-                const byHostTurn = turn > 0 ? v.notes.find((n) => Number(n.hostTurn) === turn) : undefined
-                const byLegacyTurn = turn > 0
-                  ? v.notes.find((n) => n.turn === turn && !(Number(n.hostTurn) > 0))
-                  : undefined
-                const hit = byMessageId ?? byHostTurn ?? byLegacyTurn
+                const hit = v.notes.find((n) => (
+                  (turn > 0 && n.turn === turn)
+                  || (messageId !== '' && n.finalId === messageId)
+                ))
                 // 轮号差一的容错：工具写的是"上一轮"（宿主 turn - 1），
                 // 而 tail 上的 `data-turn` 可能已经是本轮号。差一格时按 ±1 再找一次，
                 // 否则最后一轮永远挂空（2026-11-23 用户第三次报"点开没内容"）。
@@ -2129,6 +3812,7 @@ exports.apply = function apply(ctx) {
         runContribute(contributeIcon, 'settings icon')
         runContribute(contributeContext, 'context badge')
         runContribute(contributeNotes, 'round notes badge')
+        runContribute(contributePhase, 'phase anchor badge')
         runContribute(contributeNoteActions, 'round note action')
 
         // 轮记优先用官方槽位（assistant-actions）渲染在每轮末尾。

@@ -181,25 +181,20 @@ runScenario('age-policy', '轮龄保护与各档位（1/2/3/9/10轮）', ({ chec
   const b = bodyOf(sid, rounds);
   const { body, res, stats } = fold(b);
   const msgs = body.messages;
-  const byRound = (n) => {
-    const start = 1 + (n - 1) * 4;
-    return msgs.slice(start, start + 4);
-  };
-  const origByRound = (n) => b.messages.slice(1 + (n - 1) * 4, 1 + (n - 1) * 4 + 4);
-  check('当前轮（第12轮）一字不动', JSON.stringify(byRound(12)) === JSON.stringify(origByRound(12)));
+  // 2026-12-29：折叠改成**整条删掉**（不再留占位），每轮消息数不再固定 4 条 ⇒ 按内容找。
+  const has = (re) => msgs.find((m) => re.test(String(m?.content ?? '')));
+  check('当前轮（第12轮）一字不动',
+    JSON.stringify(msgs.slice(-4)) === JSON.stringify(b.messages.slice(-4)));
   check('currentRoundFolded 恒 0', res.currentRoundFolded === 0);
-  const m11 = byRound(11);
-  check('上一轮（a=2）工具结果变固定占位〔已折叠〕', m11[2].content === '〔已折叠〕', m11[2].content.slice(0, 30));
-  check('上一轮（a=2）工具入参合法JSON占位', /^\{"__folded":/.test(m11[1].tool_calls[0].function.arguments), m11[1].tool_calls[0].function.arguments.slice(0, 40));
-  check('上一轮思考保留', typeof m11[1].reasoning_content === 'string' && m11[1].reasoning_content.length > 0);
-  check('第3轮（a=10）工具结果清空', byRound(3)[2].content === '');
-  check('第3轮（a=10）用户正文整轮清空', byRound(3)[0].content === '');
-  check('第3轮（a=10）思考三键清空', !byRound(3)[1].reasoning_content && !byRound(3)[3].reasoning_content);
-  check('第3轮（a=10）工具入参为 {}', byRound(3)[1].tool_calls[0].function.arguments === '{}');
-  const m4 = byRound(4); // a=9
-  check('第4轮（a=9）用户原话保留', m4[0].content === origByRound(4)[0].content);
-  check('第4轮（a=9）助手正文折为折叠行', m4[3].content.startsWith('〔已折叠：AI 回复'), m4[3].content.slice(0, 40));
-  check('第4轮（a=9）思考仍保留', m4[3].reasoning_content.length > 0);
+  check('上一轮（a=2）的工具结果/调用整条删',
+    !msgs.some((m) => m.tool_call_id === 'call-11-read'
+      || (Array.isArray(m.tool_calls) && m.tool_calls.some((c) => c.id === 'call-11-read'))));
+  check('上一轮思考保留', msgs.some((m) => typeof m?.reasoning_content === 'string' && m.reasoning_content.includes('第 11 轮思考')));
+  check('第3轮（a=10）整轮折叠（内容全没）', !has(/第 3 轮/));
+  check('第4轮（a=9）用户原话保留', msgs.some((m) => m?.role === 'user' && String(m.content).includes('第 4 轮')));
+  const folded4 = msgs.find((m) => String(m?.content ?? '').startsWith('〔已折叠：AI 回复'));
+  check('第4轮（a=9）助手正文折为折叠行', !!folded4, folded4 ? String(folded4.content).slice(0, 40) : '没找到折叠行');
+  check('第4轮（a=9）思考仍保留', !!folded4 && String(folded4.reasoning_content ?? '').length > 0);
   obs('折叠统计', `folded=${stats?.folded ?? 0} saved=${stats?.saved ?? 0} notesBlock=${res.notesBlockInjected}`);
   obs('体量变化', `原始 ${utf8(JSON.stringify(b))}B → ${utf8(JSON.stringify(body))}B`);
 });
@@ -226,11 +221,9 @@ runScenario('tool-tiers', '工具结果分层：噪声/报错/计划类/普通',
   const rounds2 = [old, ...base]; // old 是 a=6? 共6轮，old n=6 a=1? 不，最后是base 5轮，old 是最老 a=6
   const b = bodyOf(sid, rounds2);
   const { body, res } = fold(b);
-  const start = 1; // old 是第0轮? body 从 1 开始；old 为最早轮，a=6
-  const oldRound = body.messages.slice(1, 1 + old.messages.length);
-  // a=6 工具结果应清空；这里只是验证旧轮
-  check('a=6 的普通工具结果清空', oldRound[2].content === '', oldRound[2].content.slice(0, 30));
-  check('a=6 的报错工具结果也清空', oldRound[4].content === '' || oldRound[4].content === '〔已折叠〕', oldRound[4].content.slice(0, 30));
+  // 2026-12-29：整条删（不再留占位）
+  check('a=6 的四种工具结果全都整条删',
+    ['c-normal', 'c-noise', 'c-error', 'c-full'].every((id) => !body.messages.some((m) => m.tool_call_id === id)));
   // 单独构造 a=2 的混合轮：6 轮中第二个
   const h = [];
   for (let n = 1; n <= 5; n++) h.push(plainRound(n));
@@ -246,12 +239,13 @@ runScenario('tool-tiers', '工具结果分层：噪声/报错/计划类/普通',
   const cur = plainRound(7);
   const bb = bodyOf(sid, [...hmix, cur]);
   const { body: b2 } = fold(bb);
-  const mixStart = 1 + 5 * 4;
-  const mix = b2.messages.slice(mixStart, mixStart + r6.messages.length); // r6 是 a=2
-  check('a=2 正常工具结果变占位', mix[2].content === '〔已折叠〕', mix[2].content.slice(0, 30));
-  check('a=2 噪声工具结果清空', mix[3].content === '', mix[3].content.slice(0, 30));
-  check('a=2 报错工具结果保留', mix[4].content.startsWith('Error:'), mix[4].content.slice(0, 30));
-  check('a=2 计划/子代理结果全额保留', mix[5].content.startsWith('子代理结论：') && mix[5].content.length > 200, `len=${mix[5].content.length}`);
+  const tk = (id) => b2.messages.find((m) => (m.role === 'tool' || m.role === 'tool_result')
+    && (m.tool_call_id ?? m.toolCallId) === id);
+  check('a=2 正常工具结果整条删', tk('c-normal') === undefined);
+  check('a=2 噪声工具结果整条删', tk('c-noise') === undefined);
+  check('a=2 报错工具结果保留', String(tk('c-error')?.content ?? '').startsWith('Error:'));
+  check('a=2 计划/子代理结果全额保留',
+    String(tk('c-full')?.content ?? '').startsWith('子代理结论：') && String(tk('c-full')?.content ?? '').length > 200);
 });
 
 // ---------- 场景 3：低价值思考与占比 ----------
@@ -506,15 +500,16 @@ runScenario('wire-edge', 'wire 边界：孤儿tool、camelCase、tool图片数�
   const b = bodyOf(sid, rounds);
   const { body } = fold(b);
   const flat = body.messages;
+  // 2026-12-29：老轮的孤儿 tool 结果直接整条删（不再留占位/空串）
   const orphan = flat.find((m) => m.role === 'tool' && m.tool_call_id === 'missing-call-id');
-  check('孤儿 tool 结果（无匹配 assistant call）也被折掉', orphan && orphan.content !== big, orphan ? `len=${String(orphan.content).length}` : '消息丢失');
+  check('孤儿 tool 结果（无匹配 assistant call）也被整条删', orphan === undefined, orphan ? `len=${String(orphan.content).length}` : '');
   const imgTool = flat.find((m) => m.role === 'tool' && Array.isArray(m.content) && m.content.some((p) => p?.type === 'image_url'));
   const hasBigImg = JSON.stringify(flat).includes('B'.repeat(5000));
   check('tool 结果数组里的 image_url 大图被折掉', !hasBigImg, hasBigImg ? '仍保留 40KB 图片 base64' : '已移除');
   const camelAsst = flat.find((m) => Array.isArray(m.toolCalls));
-  check('camelCase toolCalls 参数被折', camelAsst && /^\{"__folded":/.test(camelAsst.toolCalls[0].fn.arguments), camelAsst?.toolCalls?.[0]?.fn?.arguments?.slice(0, 30));
+  check('camelCase toolCalls 整条删', camelAsst === undefined, camelAsst?.toolCalls?.[0]?.fn?.arguments?.slice(0, 30));
   const camelTool = flat.find((m) => m.role === 'tool_result');
-  check('camelCase toolCallId 的结果被折', camelTool && camelTool.content === '', String(camelTool?.content).slice(0, 30));
+  check('camelCase toolCallId 的结果整条删', camelTool === undefined, String(camelTool?.content).slice(0, 30));
   const badArg = flat.find((m) => m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.some((c) => c.id === 'bad-arg'));
   check('当前轮非法 arguments 被补成合法 JSON（{}）', badArg && (() => { try { const o = JSON.parse(badArg.tool_calls[0].function.arguments); return o !== null && typeof o === 'object'; } catch { return false; } })(), badArg?.tool_calls?.[0]?.function?.arguments);
   obs('wire统计', `outBytes=${utf8(JSON.stringify(body))} orig=${utf8(JSON.stringify(b))}`);
@@ -526,8 +521,10 @@ runScenario('current-round-huge', '当前轮超长：按设计不折（记录体
   const rounds = [plainRound(1), plainRound(2, { toolLen: 120000, thinkLen: 80000, finalText: ('当前轮答复：' + '正文内容。'.repeat(200000)) })];
   const b = bodyOf(sid, rounds);
   const { body, res } = fold(b);
-  const cur = body.messages.slice(1 + 4);
-  const origCur = b.messages.slice(1 + 4);
+  // 老轮删掉了工具交换 ⇒ 当前轮起点按 user 内容找（不再写死下标）
+  const curAt = body.messages.findIndex((m) => m?.role === 'user' && String(m.content).includes('第 2 轮'));
+  const cur = body.messages.slice(curAt);
+  const origCur = b.messages.slice(b.messages.findIndex((m) => m?.role === 'user' && String(m.content).includes('第 2 轮')));
   check('当前轮（包括 120KB 工具结果/80KB 思考/长正文）一字不动', JSON.stringify(cur) === JSON.stringify(origCur));
   check('currentRoundFolded 为 0（无病态兜底）', res.currentRoundFolded === 0);
   const curBytes = totalMsgBytes(cur);
