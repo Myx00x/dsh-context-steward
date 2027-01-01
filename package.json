@@ -1,6 +1,6 @@
 {
   "name": "dsh-context-steward",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "DeepSeek Harness (DSH) plugin for persistent behavior constraints, project memory, prompt/context management, folding proxy, session prewarm/retention, and Windows desktop helpers.",
   "license": "SEE LICENSE IN LICENSE",
   "author": "Myx00x",
@@ -42,7 +42,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node test/history-prewarm.mjs && node test/history-prewarm-client.mjs && node test/round-notes-in-context.mjs && node test/note-accounting.mjs && node test/fold-stable-anchor.mjs && node test/ocg-model-discovery.mjs",
+    "test": "node test/history-prewarm.mjs && node test/history-prewarm-client.mjs && node test/round-notes-in-context.mjs && node test/note-accounting.mjs && node test/fold-stable-anchor.mjs && node test/ocg-model-discovery.mjs && node test/think-plan-flow.mjs && node test/think-plan-scheduling.mjs && node test/prompt-wording-consistency.mjs",
     "simulate:fold": "node tools/fold-simulation.mjs",
     "build:client": "node build-client.mjs",
     "package:zip": "node tools/package-zip.mjs -Zip"

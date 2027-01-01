@@ -38,7 +38,7 @@
 ### 实测范围与边界
 
 - 最后实机验证：2026-12，Windows x64 桌面版 DSH `0.3.0-rc.3`，Node `24.20.0`；宿主日志可见配置加载、预加载/常驻、提示音/进程守护等启动链路。
-- 开发机私有的完整回归矩阵含 200+ 项（包括直接从 DSH `app.asar` 抽真包核对契约的冒烟与集成测试）；**公开仓库随附不依赖本机 DSH 安装的预加载、轮记回填/分桶与折叠稳定锚回归**，其余测试依赖本机 DSH 安装与内部夹具，不保证开箱运行。
+- 开发机私有的完整回归矩阵含 200+ 项（包括直接从 DSH `app.asar` 抽真包核对契约的冒烟与集成测试）；**公开仓库随附不依赖本机 DSH 安装的预加载、轮记回填/分桶、折叠稳定锚、OCG 目录与规划段/提示词口径回归**，其余测试依赖本机 DSH 安装与内部夹具，不保证开箱运行。
 - 未测试：DSH 0.1.x（没有 Agent 预设机制）、其他 Windows/DSH nightly 组合、Linux、macOS、跨 Host 进程、独立 Node CLI 场景。
 - 本项目不是 DeepSeek 官方项目，也不包含 DSH 本体或 asar 包；随仓库附带本地检索模型 `bge-small-zh-v1.5` 的 ONNX 权重（上游 MIT 许可，来源与校验值见 `models/README.md`）。
 
@@ -113,9 +113,16 @@
 - 预加载与常驻有资源预算（条数、源体积、可用内存）；超预算或 CPU>50% 时会暂停、跳过或降级为 prepared，不等于每个对话都保证瞬时打开。
 - 预加载/常驻、提示音、进程守护等 Windows 原生增强依赖 DSH 内部实现和 Windows API；换版本/系统可能静默降级或失效，需按上表重新核对。
 - 折叠代理依赖 provider 的 OpenAI 兼容行为；不同上游对 reasoning、tool call、流式增量的字段不同，可能只对已验证 provider 有效。
-- 公开仓库随附预加载、轮记回填/分桶与折叠稳定锚回归；其余集成测试依赖开发机本地 DSH 与私有夹具，未随仓库发布。
+- 公开仓库随附预加载、轮记回填/分桶、折叠稳定锚、OCG 目录与规划段/提示词口径回归；其余集成测试依赖开发机本地 DSH 与私有夹具，未随仓库发布。
 
 ## 更新记录
+
+### 0.1.9（2027-01-01）
+
+- **提示词口径统一**：`lib/think-plan.js` / `lib/unified-prompt.js` / `lib/apply.js` 收口 6 处新旧矛盾——规划段改条件式流程（涉旧东西/约定/踩坑先搜；能从眼前代码或上下文直接确定就跳过；够了就停、同一篇不反复读）；CORE 派活按 `dsh_subagent_run` 的 capable / grunt 两档重写，写明宿主原生 subagent / workflow 已停用；清掉 grep 与 workflow 脚本残留；改前必读与上下文卫生同口径；记忆分节编号 1..10 连续、铁律注明第 6 条在快出结果时单独提醒。CORE 2996/3000 字。
+- **批处理提示（学 MiniMax Code）**：新增 `lib/think-plan.js` 的 `BATCH_HINT` / `applyBatchHintSchema`，由 `lib/proxy-fold.js` 在每次出站请求给 `read` / `quick_ref_read` 的工具描述追加「互不依赖的读取/搜索可同一回复并批；仅参数依赖才串行」（工具描述每次请求都重发，不依赖首轮提醒）；规划段补「这一阶段的独立读取一次列齐同批发出、别每读一个就停下来想一下、先发信号最强的独立检查，够了就停」。
+- 同步 0.1.8 之后的本机修复：统一提示按会话设置裁剪与动态块补回；悬停预热 `/hint`；「开启新内容」按钮即时反馈；重启 `/st` 回马枪与判忙修复；`read_type=glance` 看一眼读取；`quick_ref_read` detail 下钻根修复与 detail-only 不画地图；归档根否定分句修复；本地检索 idle 释放崩溃与 OOM 语料封顶加固；记忆写法规则（称呼/易漏点）；缓存与检索三修。
+- 公开测试新增 `test/think-plan-flow.mjs`、`test/think-plan-scheduling.mjs`、`test/prompt-wording-consistency.mjs`，并同步 `test/history-prewarm.mjs` 的 `/hint` 路由断言。
 
 ### 0.1.8（2026-12-30）
 
@@ -129,7 +136,7 @@
 
 ```powershell
 node --version        # >=22
-npm test              # 公开仓库：预加载、轮记回填/分桶、折叠稳定锚与 OCG 目录回归
+npm test              # 公开仓库：预加载、轮记回填/分桶、折叠稳定锚、OCG 目录与规划段/提示词口径回归
 node tools/fold-simulation.mjs --out <目录>  # 离线折叠流程模拟（16 个场景）
 node tools/usage-replay.mjs --last 1500     # 用本机会话存档回放真机事件（需先有 ~/.dsh/sessions）
 node build-client.mjs # 修改 src/client.js 后重建 lib/client.js

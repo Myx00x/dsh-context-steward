@@ -800,6 +800,44 @@ function installHistoryPrewarm() {
     // 点击选会话后立刻给 Host 一个暂停信号，不等 250ms 轮询或 5 秒兜底；
     // bubble 阶段不会抢 DSH 自己的点击，只读取真正的行点击结果。
     try { document.addEventListener('click', function (event) { rememberClickedRow(event && event.target) }, { capture: false, passive: true }) } catch (error) { /* ignore */ }
+    // 2026-12-30：指针停在侧栏某条会话上就先让 Host 预热它（80ms 去抖）。
+    // 还没被预加载好的会话一点就弹「载入历史…」（Host 要整份冷读，几秒）；
+    // 悬停先起跑，等真点下去时多半已 prepared 命中（几毫秒）。失败静默。
+    var hintedAt = {}
+    var hintTimer = 0
+    var hintSid = ''
+    var sendHint = function (sid) {
+      if (!sid || sid === activeSid) return
+      var now = Date.now()
+      if (hintedAt[sid] !== undefined && now - hintedAt[sid] < 30000) return
+      hintedAt[sid] = now
+      try {
+        fetch(BASE + '/hint', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          cache: 'no-store', body: JSON.stringify({ sid: sid }), keepalive: true,
+        }).catch(function () {})
+      } catch (error) { /* 旁路失败不碰页面 */ }
+    }
+    try {
+      document.addEventListener('pointerover', function (event) {
+        try {
+          if (!ready) return
+          var target = event && event.target
+          if (!target || typeof target.closest !== 'function') return
+          var row = target.closest('[data-row-key^="session:"]')
+          if (!row) return
+          var key = row.getAttribute('data-row-key') || ''
+          var sid = key.slice(8)
+          if (sid === '' || sid === activeSid || sid === hintSid) return
+          hintSid = sid
+          if (hintTimer) { try { window.clearTimeout(hintTimer) } catch (error) { /* ignore */ } }
+          hintTimer = window.setTimeout(function () {
+            hintTimer = 0
+            if (hintSid === sid) sendHint(sid)
+          }, 80)
+        } catch (error) { /* 旁路失败不碰指针事件 */ }
+      }, { capture: true, passive: true })
+    } catch (error) { /* 旧环境不支持 options 时忽略 */ }
     try { document.addEventListener('visibilitychange', function () { wake(0) }, { passive: true }) } catch (error) { /* ignore */ }
     try { window.addEventListener('focus', function () { wake(0) }, { passive: true }) } catch (error) { /* ignore */ }
     try { window.addEventListener('pageshow', function () { wake(0) }, { passive: true }) } catch (error) { /* ignore */ }
@@ -3387,8 +3425,9 @@ exports.apply = function apply(ctx) {
          * 「开启新内容」分界按钮（2026-12-28 用户定）。
          *
          * 点一下 ＝ 把「此刻之前」标成旧内容：下一请求起，锚之前（hostTurn ≤ 锚）的轮
-         * 在代理层按最老档整轮折叠（只留轮记），锚之后照旧。再点一下＝撤销。
-         * 状态在服务端 phase-anchor.json（按会话）；本组件只负责显示 / 翻转（同 QuickRefChip 的旧办法）。
+         * 在代理层按最老档整轮折叠（只留轮记），锚之后照旧。2026-12-30 起按钮**每点一次都是重新以此刻为锚**
+         * 并立刻恢复平常样子（不再停在「已切段」）；要取消锚用旁边那个小的「撤销」。
+         * 状态在服务端 phase-anchor.json（按会话）；本组件只负责显示 / 提交（同 QuickRefChip 的旧办法）。
          */
         const PhaseAnchorBadge = function PhaseAnchorBadge(props) {
           const sessionId = typeof props?.sessionId === 'string' ? props.sessionId : ''
@@ -3448,25 +3487,30 @@ exports.apply = function apply(ctx) {
             return () => { alive.current = false }
           }, [load])
 
+          const postAnchor = (action) => fetch(`${SETTINGS_ROUTE}/phase-anchor`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ session: sidNow(), action }),
+          }).then(async (r) => {
+            let v
+            try { v = await r.json() } catch { v = undefined }
+            return { v, status: r.status }
+          })
+
+          // 2026-12-30 用户定：按钮每点一次都是「以此刻为新边界」，成功后就回到平常样子——
+          // 方便再按一次把锚推到更新的轮，不再是"已切段/未切段"的翻转开关。
+          // 锚本身仍在服务端留着：折叠只改发给上游的请求、不写回会话库，每个请求都要靠它把旧轮折掉；
+          // 清掉锚的话下一轮旧内容会整批长回来（还会炸前缀缓存）。
           const flip = () => {
             if (busy || !hasFetch) return
             setBusy(true)
-            const sid = sidNow()
-            const action = anchor !== null && anchor !== undefined ? 'clear' : 'set'
-            fetch(`${SETTINGS_ROUTE}/phase-anchor`, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ session: sid, action }),
-            }).then(async (r) => {
-              let v
-              try { v = await r.json() } catch { v = undefined }
-              return { v, status: r.status }
-            }).then(({ v, status }) => {
+            postAnchor('set').then(({ v, status }) => {
               if (!alive.current) return
               if (v?.ok === true) {
                 setAnchor(v.anchor ?? null)
-                if (action === 'set') say(`已开启：锚在宿主轮 ${v.anchor?.hostTurn ?? '?'}，下一请求起生效`, false)
-                else say('已撤销：恢复按轮龄折叠', false)
+                const ht = v.anchor?.hostTurn ?? '?'
+                if (v.changed === false) say(`已是最新：锚已在宿主轮 ${ht}（还没有更新的轮次）`, false)
+                else say(`已开启：锚在宿主轮 ${ht}，下一请求起该轮及更早按旧内容折叠`, false)
               } else {
                 say(`未生效：${v?.error ?? ('HTTP ' + status)}`, true)
               }
@@ -3474,9 +3518,20 @@ exports.apply = function apply(ctx) {
               .then(() => { if (alive.current) setBusy(false) })
           }
 
+          const undoPhase = () => {
+            if (busy || !hasFetch) return
+            setBusy(true)
+            postAnchor('clear').then(({ v, status }) => {
+              if (!alive.current) return
+              if (v?.ok === true) { setAnchor(null); say('已撤销：恢复按轮龄折叠', false) }
+              else say(`撤销失败：${v?.error ?? ('HTTP ' + status)}`, true)
+            }).catch(() => { if (alive.current) say('撤销失败：网络错误', true) })
+              .then(() => { if (alive.current) setBusy(false) })
+          }
+
           const on = anchor !== null && anchor !== undefined
           const title = on
-            ? `已开启新内容（锚在宿主轮 ${anchor?.hostTurn ?? '?'}）：锚之前的轮按旧内容整轮折叠。点一下撤销。`
+            ? `已开启新内容（锚在宿主轮 ${anchor?.hostTurn ?? '?'}）：按钮每点一次都把锚推到当前轮；旁边的「撤销」取消分界。`
             : '开启新内容：把此前的轮标成旧内容（下一请求起按最老档整轮折叠，只留轮记）。点一下立即生效。'
           return React.createElement('div', {
             style: {
@@ -3490,18 +3545,31 @@ exports.apply = function apply(ctx) {
             onClick: flip,
             title,
             disabled: busy,
-            'data-state': on ? 'on' : 'off',
+            'data-state': 'off',
             style: {
               fontSize: '12px', lineHeight: '20px', color: 'inherit',
-              opacity: on ? '1' : '0.72',
-              background: on ? 'rgba(240,180,80,0.22)' : 'rgba(128,128,128,0.10)',
-              border: on ? '1px solid rgba(240,180,80,0.7)' : '1px solid rgba(128,128,128,0.35)',
+              opacity: '0.72',
+              background: 'rgba(128,128,128,0.10)',
+              border: '1px solid rgba(128,128,128,0.35)',
               borderRadius: '10px', padding: '0 8px',
               cursor: busy ? 'progress' : 'pointer', fontFamily: 'inherit',
               whiteSpace: 'nowrap', wordBreak: 'keep-all',
               display: 'inline-block', flexShrink: 0,
             },
-          }, busy ? '处理中…' : (on ? '新内容已切段' : '开启新内容')),
+          }, busy ? '处理中…' : '开启新内容'),
+          on ? React.createElement('button', {
+            type: 'button',
+            onClick: undoPhase,
+            disabled: busy,
+            title: `撤销分界（现在锚在宿主轮 ${anchor?.hostTurn ?? '?'}）`,
+            'data-action': 'undo',
+            style: {
+              fontSize: '11px', lineHeight: '20px', color: 'inherit',
+              opacity: '0.6', background: 'transparent', border: 'none',
+              padding: '0 4px', cursor: busy ? 'progress' : 'pointer', fontFamily: 'inherit',
+              whiteSpace: 'nowrap', wordBreak: 'keep-all',
+            },
+          }, '撤销') : null,
           msg === '' ? null : React.createElement('span', {
             role: 'status',
             'aria-live': 'polite',

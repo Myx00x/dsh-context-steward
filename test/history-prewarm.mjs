@@ -441,13 +441,18 @@ test('本机路由：plan/activity/state 正常；坏输入、超限、错方法
   };
   const server = fakeRouteServer();
   const logs = [];
-  const disposers = registerHistoryPrewarmRoutes(server.webServer, { controller, log: line => logs.push(line) });
-  assert.equal(disposers.length, 3);
+  const hints = [];
+  const disposers = registerHistoryPrewarmRoutes(server.webServer, {
+    controller, log: line => logs.push(line),
+    onHint: (id) => { hints.push(id); return true; },
+  });
+  assert.equal(disposers.length, 4);
   assert.deepEqual(server.routes.map(r => r.path), [
-    HISTORY_PREWARM_ROUTE + '/plan', HISTORY_PREWARM_ROUTE + '/activity', HISTORY_PREWARM_ROUTE + '/state',
+    HISTORY_PREWARM_ROUTE + '/plan', HISTORY_PREWARM_ROUTE + '/activity',
+    HISTORY_PREWARM_ROUTE + '/hint', HISTORY_PREWARM_ROUTE + '/state',
   ]);
-  assert.match(logs[0], /routes registered \/dsh-context-steward-prewarm\/plan\|activity\|state/);
-  const [plan, activity, getState] = server.routes;
+  assert.match(logs[0], /routes registered \/dsh-context-steward-prewarm\/plan\|activity\|hint\|state/);
+  const [plan, activity, hint, getState] = server.routes;
   const body = { pageReady: true, currentSid: sid.a1, rows: [{ kind: 'workspace', expanded: true }] };
   let r = await invokeRoute(plan, 'POST', JSON.stringify(body));
   assert.equal(r.status, 200);
@@ -465,6 +470,18 @@ test('本机路由：plan/activity/state 正常；坏输入、超限、错方法
   assert.deepEqual(activities, [123456]);
   r = await invokeRoute(activity, 'POST', '{}');
   assert.equal(r.status, 400);
+  // 2026-12-30 悬停预热：POST {sid} → onHint，永远 200（旁路，失败不影响页面）；
+  // 非法 id 不当成命中；GET 405。
+  r = await invokeRoute(hint, 'POST', JSON.stringify({ sid: sid.a2 }));
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.json, { ok: true, accepted: true });
+  assert.deepEqual(hints, [sid.a2]);
+  r = await invokeRoute(hint, 'POST', JSON.stringify({ sid: 'not-a-session' }));
+  assert.equal(r.status, 200);
+  assert.equal(r.json.accepted, false);
+  assert.equal(hints.length, 1, '非法 id 不该调 onHint');
+  r = await invokeRoute(hint, 'GET');
+  assert.equal(r.status, 405);
   r = await invokeRoute(getState, 'GET');
   assert.equal(r.status, 200);
   assert.deepEqual(r.json, state);
